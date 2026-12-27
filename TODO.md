@@ -159,36 +159,25 @@ stream  mimalloc        22    1.413    0.755    1.627
 
 # Result R3 scaling
 
-docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/threads.sh
 
-mode    memory     threads    front  longest    total
-usual   glibc            1    0.625    0.430    7.796
-usual   glibc            4    0.631    0.461    2.676
-usual   glibc            6    0.627    0.639    2.335
-usual   glibc            8    0.618    0.566    2.019
-usual   glibc           10    0.628    0.737    2.056
-usual   glibc           12    0.700    0.728    1.987
-usual   glibc           16    0.699    0.971    1.998
-usual   glibc           22    0.685    1.201    2.011
-stream  glibc            1    0.767    0.390    7.719
-stream  glibc            4    0.840    0.404    2.032
-stream  glibc            6    1.073    0.519    1.847
-stream  glibc            8    1.293    0.604    1.629
-stream  glibc           10    1.363    0.742    1.592
-stream  glibc           12    1.355    0.684    1.574
-stream  glibc           16    1.360    0.636    1.582
-stream  glibc           22    1.324    0.682    1.547
-usual   mimalloc         1    0.605    0.419    7.575
-usual   mimalloc         4    0.627    0.502    2.707
-usual   mimalloc         6    0.598    0.645    2.508
-usual   mimalloc         8    0.674    0.664    2.238
-usual   mimalloc        10    0.711    0.684    2.028
-usual   mimalloc        12    0.621    0.869    1.980
-usual   mimalloc        16    0.658    0.998    2.042
-usual   mimalloc        22    0.658    1.111    1.891
-stream  mimalloc         1    0.834    0.357    7.159
-stream  mimalloc         4    1.021    0.503    2.401
-stream  mimalloc         6    1.129    0.622    1.974
-stream  mimalloc         8    1.301    0.640    1.654
-stream  mimalloc        10    1.442    0.684    1.663
-stream  mimalloc        22    1.413    0.755    1.627
+docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/scaling.sh
+
+what                 N     wall     user      sys
+threads              1     7.67     7.82     0.13
+threads, stream      1     7.32     7.46     0.11
+copies               1     7.93     8.10     0.10
+threads              4     2.77     8.43     0.13
+threads, stream      4     2.05     7.74     0.12
+copies               4     8.97     9.10     0.11
+threads              8     2.13    10.14     0.14
+threads, stream      8     1.35     9.52     0.22
+copies               8    13.53    13.60     0.12
+threads             12     2.11    13.01     0.33
+threads, stream     12     1.65    12.58     0.20
+copies              12    18.56    18.43     0.21
+threads             16     2.04    14.62     0.33
+threads, stream     16     1.59    12.22     0.20
+copies              16    22.77    22.12     0.28
+threads             22     1.96    18.82     0.86
+threads, stream     22     1.67    12.30     0.34
+copies              22    30.86    25.51     0.4
