@@ -1,0 +1,124 @@
+diff --git a/src/clang-warp.cpp b/src/clang-warp.cpp
+index 019a37c..c9d2f0d 100644
+--- a/src/clang-warp.cpp
++++ b/src/clang-warp.cpp
+@@ -42,6 +42,8 @@
+ #include "clang/Driver/Tool.h"
+ #include "clang/Frontend/CompilerInstance.h"
+ #include "clang/Frontend/CompilerInvocation.h"
++#include "clang/Frontend/FrontendActions.h"
++#include "clang/Lex/PreprocessorOptions.h"
+ #include "clang/Frontend/TextDiagnosticPrinter.h"
+ #include "lld/Common/Driver.h"
+ #include "llvm/ADT/DenseMap.h"
+@@ -63,6 +65,7 @@
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/InitLLVM.h"
++#include "llvm/Support/Path.h"
+ #include "llvm/Support/Program.h"
+ #include "llvm/Support/SHA1.h"
+ #include "llvm/Support/TargetSelect.h"
+@@ -88,7 +91,7 @@ struct Config {
+   unsigned jobs = 0;
+   Pipeline pipeline = Pipeline::Balanced;
+   bool time = false, verify = false;
+-  bool stream = false, checkIr = false;
++  bool stream = false, checkIr = false, shareHeaders = false;
+   uint64_t chunkWeight = 4000;  // the same for --warp-stream: smaller, so that the last chunk ends soon
+   uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
+   unsigned importLimit = 60;    // largest callee imported from another partition, same unit
+@@ -103,7 +106,9 @@ struct Stats {
+   double front = 0, plan = 0, write = 0, read = 0, opt = 0, codegen = 0, longest = 0;
+   std::string longestName;  // largest function of the slowest partition
+   uint64_t insts = 0, imported = 0;
+-  unsigned parts = 0, promoted = 0;
++  unsigned parts = 0, promoted = 0, shared = 0;
++  std::atomic<unsigned> unshared{0};  // files that failed with the shared headers
++  double sharing = 0;
+   std::set<std::string> notes;  // why files were not streamed
+   std::vector<std::string> trace;
+   void add(double &slot, double v) {
+@@ -667,6 +672,7 @@ struct Unit {
+   std::string output;              // the object file the driver planned
+   std::string id;                  // names this file among those that may be linked together
+   std::string diagnostics;
++  std::string sharedHeader;        // precompiled standard headers, if this file uses them
+   bool ok = false;
+   BackendOptions backend;
+   SmallVector<char, 0> bitcode;
+@@ -837,12 +843,23 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
+   auto *early = new clang::TextDiagnosticPrinter(os, dopts.get());
+   clang::DiagnosticsEngine diags(ids, dopts, early);
+   if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return;
++  if (!u.sharedHeader.empty()) {
++    ci.getPreprocessorOpts().ImplicitPCHInclude = u.sharedHeader;
++    ci.setVerboseOutputStream(std::make_unique<raw_null_ostream>());  // no "errors generated": it may run again
++  }
+   ci.createDiagnostics(new clang::TextDiagnosticPrinter(os, &ci.getDiagnosticOpts()));
+   ci.getCodeGenOpts().DisableLLVMPasses = true;
+   ci.getFrontendOpts().DisableFree = false;
+   clang::EmitLLVMOnlyAction action(ctx.get());
+   bool ok = ci.ExecuteAction(action);
+   std::unique_ptr<Module> m = action.takeModule();
++  if ((!ok || !m) && !u.sharedHeader.empty()) {  // again without it: the errors must be clang's own
++    os.flush();
++    u.diagnostics.clear();
++    u.sharedHeader.clear();
++    ++stats.unshared;
++    return runUnit(u, self, pool);
++  }
+   if (!ok || !m) return;
+   u.backend = backendOptions(ci);
+   double front = since(t0);
+@@ -878,6 +895,8 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
+   for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
+ }
+ 
++#include "share-headers.h"
++
+ // ---------------------------------------------------------------- linking
+ 
+ int memoryFile(ArrayRef<char> data) {
+@@ -915,6 +934,7 @@ const char *usage =
+     "  --warp-partition=<n>                IR instructions per partition (default: 14000)\n"
+     "  --warp-import=<n>                   largest function imported for inlining (default: 60)\n"
+     "  --warp-stream                       compile one C file while it is parsed (experimental)\n"
++    "  --warp-share-headers                analyze the C++ standard headers once for all files\n"
+     "  --warp-check-ir                     the same, and compare all IR with that of the whole file\n"
+     "  --warp-verify                       run the IR verifier on every partition\n"
+     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
+@@ -960,6 +980,7 @@ int main(int argc, char **argv) {
+     else if (a == "--warp-time") opts.time = true;
+     else if (a == "--warp-verify") opts.verify = true;
+     else if (a == "--warp-stream") opts.stream = true;
++    else if (a == "--warp-share-headers") opts.shareHeaders = true;
+     else if (a == "--warp-check-ir") opts.stream = opts.checkIr = true;
+     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
+     else if (a.consume_front("--warp-import=")) number(a, opts.importLimit);
+@@ -1031,11 +1052,17 @@ int main(int argc, char **argv) {
+     cl::ParseCommandLineOptions(int(v.size()), v.data());
+   }
+ 
++  if (opts.shareHeaders) {
++    auto t = Clock::now();
++    shareHeaders(units, clang);
++    stats.sharing = since(t);
++  }
+   {
+     Pool pool(opts.jobs);
+     for (Unit &u : units) pool.addFrontEnd([&u, &clang, &pool] { runUnit(u, clang, pool); });
+     pool.wait();
+   }
++  if (stats.shared && stats.unshared == stats.shared) dropSharedHeaders();  // out of date: make them again next time
+   double compiled = since(start);
+ 
+   bool failed = false;
+@@ -1106,6 +1133,7 @@ int main(int argc, char **argv) {
+                      unsigned(units.size()), (unsigned long long)stats.insts, stats.parts, stats.promoted,
+                      (unsigned long long)stats.imported, 100.0 * stats.imported / std::max<uint64_t>(stats.insts, 1),
+                      opts.jobs)
++           << format("  headers   %7.3f s   (wall; shared by %u files)\n", stats.sharing, stats.shared)
+            << format("  front end %7.3f s   (thread time, all files)\n", stats.front)
+            << format("  plan      %7.3f s\n  serialize %7.3f s\n", stats.plan, stats.write)
+            << format("  read      %7.3f s\n  optimize  %7.3f s\n  codegen   %7.3f s\n", stats.read, stats.opt,

@@ -1,0 +1,34 @@
+diff --git a/src/clang-warp.cpp b/src/clang-warp.cpp
+index 019a37c..b1a9825 100644
+--- a/src/clang-warp.cpp
++++ b/src/clang-warp.cpp
+@@ -82,7 +82,7 @@ namespace {
+ 
+ // ---------------------------------------------------------------- options and timing
+ 
+-enum class Pipeline { Fast, Balanced, Full };
++enum class Pipeline { Turbo, Fast, Balanced, Full };
+ 
+ struct Config {
+   unsigned jobs = 0;
+@@ -964,7 +964,8 @@ int main(int argc, char **argv) {
+     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
+     else if (a.consume_front("--warp-import=")) number(a, opts.importLimit);
+     else if (a.consume_front("--warp-pipeline=")) {
+-      if (a == "fast") opts.pipeline = Pipeline::Fast;
++      if (a == "turbo") opts.pipeline = Pipeline::Turbo;
++      else if (a == "fast") opts.pipeline = Pipeline::Fast;
+       else if (a == "balanced") opts.pipeline = Pipeline::Balanced;
+       else if (a == "full") opts.pipeline = Pipeline::Full;
+       else return errs() << "clang-warp: unknown pipeline '" << a << "'\n", 2;
+@@ -1025,6 +1026,10 @@ int main(int argc, char **argv) {
+   std::vector<std::string> llvmArgs{"clang-warp"};
+   for (size_t i = 0; i < units[0].args.size(); ++i)
+     if (StringRef(units[0].args[i]) == "-mllvm" && i + 1 < units[0].args.size()) llvmArgs.push_back(units[0].args[i + 1]);
++  if (opts.pipeline == Pipeline::Turbo && !StringRef(join(units[0].args.begin(), units[0].args.end(), " ")).contains("-O0"))
++    // The passes of "balanced" with less inlining, and LLVM's own switches for a cheaper code generator: its fast
++    // instruction selector (which hands what it cannot do to the usual one), no scheduling, no strength reduction.
++    llvmArgs.insert(llvmArgs.end(), {"-inline-threshold=45", "-fast-isel", "-enable-misched=false", "-disable-lsr"});
+   if (llvmArgs.size() > 1) {
+     std::vector<const char *> v;
+     for (auto &s : llvmArgs) v.push_back(s.c_str());
