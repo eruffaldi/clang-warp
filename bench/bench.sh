@@ -29,6 +29,7 @@ compiler() {
   case $1 in
     gcc-14) echo "gcc-14" ;;
     clang) echo "clang-18 -fuse-ld=lld" ;;
+    warp-stream) echo "clang-warp -j $JOBS --warp-stream" ;;
     warp-*) echo "clang-warp -j $JOBS --warp-pipeline=${1#warp-}" ;;
     ftlc) echo "ftlc -j $JOBS" ;;
   esac
@@ -40,7 +41,7 @@ speed() {  # speedtest1's own total
 echo "CPU: $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1), $JOBS threads"
 echo "$(gcc-14 --version | head -1) | $(clang-18 --version | head -1) | $(ftlc --version)"
 echo
-names="gcc-14 clang warp-full warp-balanced warp-fast ftlc"
+names="gcc-14 clang warp-full warp-balanced warp-stream warp-fast ftlc"
 declare -A build run
 for n in $names; do
   build[$n]=$(best $(compiler "$n") $common $sqlite -o "sqlite-$n" -lm) || status=1
@@ -79,5 +80,10 @@ echo
 clang-warp -j 1 $common $sqlite -o one -lm && clang-warp -j 7 $common $sqlite -o seven -lm
 if cmp -s one seven; then echo "clang-warp output does not depend on -j: ok"; else echo "OUTPUT DEPENDS ON -j"; status=1; fi
 echo
-clang-warp -j "$JOBS" --warp-time $common $sqlite -o timed -lm
+clang-warp --warp-check-ir $common $sqlite -o checked -lm || status=1
+/usr/local/share/clang-warp/tests/run.sh clang-warp || status=1
+for mode in "" --warp-stream; do
+  echo
+  clang-warp -j "$JOBS" --warp-time $mode $common $sqlite -o timed -lm
+done
 exit $status

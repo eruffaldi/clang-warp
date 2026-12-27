@@ -58,5 +58,6 @@ COPY --from=ftlc /opt/ftlc /usr/local/bin/ftlc
 COPY --from=sources /src/amalgamation/sqlite3.c /src/amalgamation/sqlite3.h /src/amalgamation/speedtest1.c /src/sqlite/
 COPY --from=sources /src/lua /src/lua
 COPY bench/bench.sh /usr/local/bin/bench
+COPY tests /usr/local/share/clang-warp/tests
 WORKDIR /work
 CMD ["bench"]
