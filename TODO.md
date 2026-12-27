@@ -28,5 +28,9 @@ For comparison, on the same machine: clang 15.94 s, FTLC 0.33 s.
 
 ## Next optimizations
 
-- [ ] The front end is 0.15 to 0.2 s slower with `--warp-stream` than without it: find out why and recover it.
+- [x] Why the front end is slower with `--warp-stream` (SQLite, 2 threads: about 0.93 s against 0.76 s). About 0.12 s
+  goes into the copies of small functions that each chunk needs for inlining, work that the usual mode does later, on
+  the other threads. Giving clang only the small functions that a chunk mentions, instead of all of them, produced
+  identical object code and no measurable gain, so it was dropped.
+- [ ] Only if the 22-thread measurements show that the front end is the limit: let the other threads import those copies.
 - [ ] A cache of compiled partitions, for rebuilds after an edit.
