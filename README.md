@@ -36,7 +36,6 @@ Options are clang's; `clang-warp++` links the C++ library. `CC=clang-warp CXX=cl
 | `--warp-check-ir` | the same, and compare all its IR with that of the whole file |
 | `--warp-front-core` | with `--warp-stream`: a fast core of its own for the front end (experiment) |
 | `--warp-late-copies` | with `--warp-stream`: other threads make the inlining copies (experiment) |
-| `--warp-no-lifetimes` | IR without lifetime markers of local variables (experiment) |
 | `--warp-time` | time of each phase |
 | `--warp-verify` | check the IR of every partition |
 

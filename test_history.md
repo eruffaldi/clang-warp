@@ -32,6 +32,7 @@ file, `-O3 -march=haswell`, unless noted. December 2026.
 | Split the work better, or move it to other threads? | R3: the processor is the limit | no: reduce the work |
 | LLVM optimized with a profile? | R4: 1.92 to 1.04 s with `--warp-stream`; same object code | yes, `Dockerfile.pgo` |
 | Cache compiled partitions for rebuilds? | not measured | no: the use here is building from scratch |
+| Leave out the lifetime markers of local variables? | [alternative/no-lifetimes.md](alternative/no-lifetimes.md) | not adopted |
 
 ## Front-end options, 2 threads
 

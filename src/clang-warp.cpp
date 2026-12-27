@@ -94,7 +94,7 @@ struct Config {
   Pipeline pipeline = Pipeline::Balanced;
   bool time = false, verify = false;
   bool stream = false, checkIr = false;
-  bool frontCore = false, lateCopies = false, noLifetimes = false;  // experiments
+  bool frontCore = false, lateCopies = false;  // experiments
   uint64_t chunkWeight = 4000;  // the same for --warp-stream: smaller, so that the last chunk ends soon
   uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
   unsigned importLimit = 60;    // largest callee imported from another partition, same unit
@@ -763,7 +763,6 @@ bool runStream(Unit &u, const std::string &self, Pool &pool) {
   if (ci.getCodeGenOpts().OptimizationLevel == 0) return refuse("-O0");
   if (!ci.createTarget()) return false;
   ci.getCodeGenOpts().DisableLLVMPasses = true;
-  ci.getCodeGenOpts().DisableLifetimeMarkers |= opts.noLifetimes;
   ci.getFrontendOpts().DisableFree = false;
   u.backend = backendOptions(ci);
   auto state = std::make_unique<StreamState>();
@@ -819,7 +818,6 @@ std::string checkStream(Unit &u, const std::string &self) {
   if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return "arguments";
   ci.createDiagnostics(new clang::IgnoringDiagConsumer);
   ci.getCodeGenOpts().DisableLLVMPasses = true;
-  ci.getCodeGenOpts().DisableLifetimeMarkers |= opts.noLifetimes;
   clang::EmitLLVMOnlyAction whole(&ctx);
   ci.ExecuteAction(whole);
   std::unique_ptr<Module> m = whole.takeModule();
@@ -870,7 +868,6 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return;
   ci.createDiagnostics(new clang::TextDiagnosticPrinter(os, &ci.getDiagnosticOpts()));
   ci.getCodeGenOpts().DisableLLVMPasses = true;
-  ci.getCodeGenOpts().DisableLifetimeMarkers |= opts.noLifetimes;
   ci.getFrontendOpts().DisableFree = false;
   clang::EmitLLVMOnlyAction action(ctx.get());
   bool ok = ci.ExecuteAction(action);
@@ -950,7 +947,6 @@ const char *usage =
     "  --warp-check-ir                     the same, and compare all IR with that of the whole file\n"
     "  --warp-front-core                   with --warp-stream: a fast core of its own for the front end (experiment)\n"
     "  --warp-late-copies                  with --warp-stream: other threads make the inlining copies (experiment)\n"
-    "  --warp-no-lifetimes                 IR without lifetime markers of local variables (experiment)\n"
     "  --warp-verify                       run the IR verifier on every partition\n"
     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
 
@@ -996,7 +992,6 @@ int main(int argc, char **argv) {
     else if (a == "--warp-verify") opts.verify = true;
     else if (a == "--warp-front-core") opts.frontCore = true;
     else if (a == "--warp-late-copies") opts.lateCopies = true;
-    else if (a == "--warp-no-lifetimes") opts.noLifetimes = true;
     else if (a == "--warp-stream") opts.stream = true;
     else if (a == "--warp-check-ir") opts.stream = opts.checkIr = true;
     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;

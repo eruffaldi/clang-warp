@@ -6,7 +6,7 @@
 #   RUNS=10 SPEED_RUNS=30 SIZE=40 MARCH=haswell JOBS=$(nproc) bench
 # RUNS: builds with each compiler; SPEED_RUNS: runs of each program. One more of each comes first and does not count.
 # COMPILERS: which ones to compare; clang is always there. To try the experimental options:
-#   COMPILERS="warp-stream stream-core stream-late stream-nolife stream-all" bench
+#   COMPILERS="warp-stream stream-core stream-late stream-all" bench
 # DATA=file also saves every single time, as "what,compiler,round,seconds".
 #
 # Each figure has its mean, standard deviation (sd) and worst case. "vs clang" compares program times of the same round,
@@ -85,8 +85,7 @@ compiler() {  # its command
     warp-stream) echo "clang-warp -j $JOBS --warp-stream" ;;
     stream-core) echo "clang-warp -j $JOBS --warp-stream --warp-front-core" ;;
     stream-late) echo "clang-warp -j $JOBS --warp-stream --warp-late-copies" ;;
-    stream-nolife) echo "clang-warp -j $JOBS --warp-stream --warp-no-lifetimes" ;;
-    stream-all) echo "clang-warp -j $JOBS --warp-stream --warp-front-core --warp-late-copies --warp-no-lifetimes" ;;
+    stream-all) echo "clang-warp -j $JOBS --warp-stream --warp-front-core --warp-late-copies" ;;
     warp-*) echo "clang-warp -j $JOBS --warp-pipeline=${1#warp-}" ;;
     ftlc) echo "ftlc -j $JOBS" ;;
     *) echo "unknown-compiler-$1" ;;

@@ -2,9 +2,9 @@
 
 What was measured and decided so far is in [test_history.md](test_history.md).
 
-- [ ] **Measure the three front-end options on the 22-thread machine.** With `--warp-stream` and the optimized LLVM the
-  front end is 0.84 s of the 1.03 s. `stream-core`, `stream-late` and `stream-nolife` turn on one option each,
-  `stream-all` all three. The machine should do nothing else.
+- [ ] **Measure the two front-end options on the 22-thread machine.** With `--warp-stream` and the optimized LLVM the
+  front end is 0.84 s of the 1.03 s. `stream-core` and `stream-late` turn on one option each, `stream-all`
+  both. If they gain nothing, move them to `alternative/`. The machine should do nothing else.
 
   ```sh
   # Before "git pull", if the build cache still has the optimized LLVM: give it a name, so as not to build it again.
@@ -12,7 +12,7 @@ What was measured and decided so far is in [test_history.md](test_history.md).
   git pull
   docker build -t clang-warp .
   docker build --build-arg LLVM=clang-warp-llvm -t clang-warp-pgo -f Dockerfile.pgo .
-  docker run --rm -e COMPILERS="warp-balanced warp-stream stream-core stream-late stream-nolife stream-all ftlc" clang-warp-pgo
+  docker run --rm -e COMPILERS="warp-balanced warp-stream stream-core stream-late stream-all ftlc" clang-warp-pgo
   ```
 
 - [ ] **Make `--warp-stream` the default** where it helps: few, large C files. With the optimized LLVM it is 24% faster on
