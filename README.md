@@ -12,7 +12,8 @@ docker run --rm clang-warp          # benchmark: SQLite and Lua, gcc-14, clang, 
 docker run --rm -v "$PWD:/work" clang-warp clang-warp -O3 main.c -o app
 ```
 
-`RUNS`, `SIZE`, `MARCH` and `JOBS` change the benchmark: `docker run --rm -e JOBS=10 clang-warp`.
+`RUNS` (builds with each compiler, 10), `SPEED_RUNS` (runs of each program, 30), `COMPILERS`, `SIZE`, `MARCH` and `JOBS`
+change the benchmark: `docker run --rm -e RUNS=20 clang-warp`. `DATA=<file>` saves every single time.
 
 Without Docker, on Ubuntu 24.04, install the packages in the Dockerfile, then:
 
@@ -33,6 +34,9 @@ Options are clang's; `clang-warp++` links the C++ library. `CC=clang-warp CXX=cl
 | `--warp-pipeline=full` | clang's own `-O1`/`-O2`/`-O3` passes on every partition |
 | `--warp-stream` | compile one C file while it is parsed (experimental, see below) |
 | `--warp-check-ir` | the same, and compare all its IR with that of the whole file |
+| `--warp-front-core` | with `--warp-stream`: a fast core of its own for the front end (experiment) |
+| `--warp-late-copies` | with `--warp-stream`: other threads make the inlining copies (experiment) |
+| `--warp-no-lifetimes` | IR without lifetime markers of local variables (experiment) |
 | `--warp-time` | time of each phase |
 | `--warp-verify` | check the IR of every partition |
 
@@ -101,9 +105,16 @@ SQLite is not in the profile. The object code for it is the same, byte for byte,
 | clang-warp fast | 2.14 s (7.6x) | 1.17 s (14.0x) | +3.6%, +1.0% |
 | FTLC 0.4.25 | 0.34 s (47x) | | +2.3%, -1.9% |
 
-"Program" has the values of the two runs. An optimized LLVM makes the same SQLite code, so their difference is noise: on
-this machine a few percent mean nothing. Counting instructions on the 2-thread machine, `balanced` runs 6.6% more than
-clang and `stream` 7.4% more.
+The last column is the speed of the compiled program, not of the compiler: how much longer or shorter SQLite's
+`speedtest1` takes than when clang `-O3` builds it. Negative is faster, positive is slower. The first value is from the
+benchmark with Ubuntu's LLVM (R1), the second from the one with the optimized LLVM (R4), each the best of 5 runs.
+
+An optimized LLVM makes the same SQLite code, so the two values of a clang-warp row should be equal: how far apart they
+are, up to 11 points, is the noise of this machine. Do not read a few percent as a gain or a loss. Counting
+instructions on the 2-thread machine, `balanced` runs 6.6% more than clang and `stream` 7.4% more.
+
+The benchmark now gives the mean, standard deviation and worst case of many runs, for the builds and for the program,
+and a 95% range for the difference from clang. This table is older than that.
 
 More threads would not help here. When 22 separate one-thread builds run at once, the processor finishes one SQLite
 every 1.4 s, about what one build with 22 threads takes: only less work makes it faster, and the optimized LLVM is that.

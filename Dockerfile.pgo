@@ -6,7 +6,13 @@
 #   docker build -t clang-warp .
 #   docker build -t clang-warp-pgo -f Dockerfile.pgo .
 #   docker run --rm clang-warp-pgo                  the same benchmark
-FROM clang-warp AS build
+#
+# After a change to clang-warp alone, LLVM need not be built again. Name the build stage once, before the change:
+#   docker build --target build -t clang-warp-llvm -f Dockerfile.pgo .
+# Then, after it:
+#   docker build -t clang-warp . && docker build --build-arg LLVM=clang-warp-llvm -t clang-warp-pgo -f Dockerfile.pgo .
+ARG LLVM=clang-warp
+FROM ${LLVM} AS build
 WORKDIR /clang-warp
 COPY src ./src
 COPY pgo ./pgo

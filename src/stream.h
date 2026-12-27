@@ -25,12 +25,15 @@ struct Chunk {
   NameMap original;
   std::string largest;
   uint64_t weight = 0;
+  unsigned number = 0;
   Clock::time_point ready;
 };
 
 class StreamConsumer : public clang::ASTConsumer {
   clang::CompilerInstance &ci;
   std::string file, suffix;
+  LateCopies *late;          // set if other threads make the inlining copies
+  StringSet<> early;         // functions that clang itself offers to later chunks
   std::function<void(std::unique_ptr<Chunk>)> emit;
   std::unique_ptr<clang::CodeGenerator> gen;
   std::unique_ptr<LLVMContext> context;
@@ -51,9 +54,9 @@ public:
   std::string problem;
   unsigned chunks = 0;
 
-  StreamConsumer(clang::CompilerInstance &ci, StringRef file, std::string suffix,
+  StreamConsumer(clang::CompilerInstance &ci, StringRef file, std::string suffix, LateCopies *late,
                  std::function<void(std::unique_ptr<Chunk>)> emit)
-      : ci(ci), file(file), suffix(std::move(suffix)), emit(std::move(emit)),
+      : ci(ci), file(file), suffix(std::move(suffix)), late(late), emit(std::move(emit)),
         context(nullptr) {
     open();
   }
@@ -146,10 +149,12 @@ public:
       if (f->getFormalLinkage() == clang::Linkage::Internal && f->hasAttr<clang::AlwaysInlineAttr>()) {
         forced.insert(f->getName());
         offered.push_back(f);
+        early.insert(f->getName());
         return gen->HandleTopLevelDecl(g);
       }
       if (f->isInlined() && f->getFormalLinkage() != clang::Linkage::Internal) {  // emitted on demand, or later
         offered.push_back(f);
+        early.insert(f->getName());
         return gen->HandleTopLevelDecl(g);
       }
       bool mark = markUsed(f);
@@ -267,6 +272,17 @@ private:
     return small;
   }
 
+  // Only clang can supply functions that it emits on demand.
+  bool canCopyLate(const Function &f) const {
+    bool ok = true;
+    eachGlobal(f, [&](const GlobalValue &g) {
+      StringRef name = g.getName();
+      name.consume_back(suffix);
+      if (isa<Function>(g) ? g.hasLocalLinkage() || early.contains(name) : !isa<GlobalVariable>(g)) ok = false;
+    });
+    return ok;
+  }
+
   void close(bool last) {
     gen->HandleTranslationUnit(ci.getASTContext());  // emits what was delayed, and the module's metadata
     auto c = std::make_unique<Chunk>();
@@ -276,7 +292,18 @@ private:
     c->largest = std::move(largest);
     c->weight = weight;
     c->context = std::move(context);
-    offered.insert(offered.end(), small.begin(), small.end());
+    std::vector<std::string> names;
+    for (clang::FunctionDecl *f : small) {
+      std::string name = (f->getName() + suffix).str();
+      if (late && canCopyLate(*c->module->getFunction(name))) {
+        names.push_back(std::move(name));
+        continue;
+      }
+      offered.push_back(f);
+      early.insert(f->getName());
+    }
+    c->number = chunks;
+    if (late) late->add(c->module.get(), std::move(names));
     // The old generator holds handles into the module: it must go before another thread touches the module.
     if (last) {
       gen.reset();
@@ -297,11 +324,12 @@ private:
 
 struct StreamAction : clang::ASTFrontendAction {
   std::string suffix;
+  LateCopies *late = nullptr;
   std::function<void(std::unique_ptr<Chunk>)> emit;
   StreamConsumer *consumer = nullptr;
   std::string problem;
   std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance &ci, StringRef file) override {
-    auto c = std::make_unique<StreamConsumer>(ci, file, suffix, emit);
+    auto c = std::make_unique<StreamConsumer>(ci, file, suffix, late, emit);
     consumer = c.get();
     return c;
   }

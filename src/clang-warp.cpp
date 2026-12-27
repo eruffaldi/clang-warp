@@ -28,7 +28,9 @@
 #include <thread>
 #include <vector>
 
+#include <cpuid.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -58,6 +60,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Linker/IRMover.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
@@ -69,7 +72,9 @@
 #include "llvm/Support/xxhash.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 
 LLD_HAS_DRIVER(elf)
 #ifdef CLANG_WARP_PROFILE
@@ -89,6 +94,7 @@ struct Config {
   Pipeline pipeline = Pipeline::Balanced;
   bool time = false, verify = false;
   bool stream = false, checkIr = false;
+  bool frontCore = false, lateCopies = false, noLifetimes = false;  // experiments
   uint64_t chunkWeight = 4000;  // the same for --warp-stream: smaller, so that the last chunk ends soon
   uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
   unsigned importLimit = 60;    // largest callee imported from another partition, same unit
@@ -182,6 +188,7 @@ public:
     }
     wake.notify_one();
   }
+  ArrayRef<pthread_t> all() const { return threads; }
   void wait() {
     std::unique_lock<std::mutex> l(m);
     idle.wait(l, [&] { return !running && front.empty() && back.empty(); });
@@ -647,7 +654,11 @@ bool compileModule(Module &m, const BackendOptions &b, SmallVectorImpl<char> &ob
 }
 
 #include "ir-check.h"
+#include "late-copies.h"
 #include "stream.h"
+#include "front-core.h"
+
+std::optional<FrontCore> frontCore;  // set if --warp-front-core found one
 
 // ---------------------------------------------------------------- one source file
 
@@ -660,6 +671,8 @@ struct StreamState {
   };
   std::deque<Piece> pieces;
   std::atomic<bool> cancel{false};
+  LateCopies late;
+  std::string suffix;
 };
 
 struct Unit {
@@ -667,6 +680,7 @@ struct Unit {
   std::string output;              // the object file the driver planned
   std::string id;                  // names this file among those that may be linked together
   std::string diagnostics;
+  bool largest = false;            // among the input files
   bool ok = false;
   BackendOptions backend;
   SmallVector<char, 0> bitcode;
@@ -700,8 +714,18 @@ void runPartition(Unit &u, unsigned k) {
 }
 
 void compileChunk(Unit &u, StreamState &st, StreamState::Piece &piece, Chunk &c, Clock::time_point begin) {
+  if (opts.lateCopies) st.late.prepare(c.number);
   if (st.cancel) return;
   auto t = Clock::now();
+  if (opts.lateCopies) {
+    if (!st.late.import(*c.module, c.number, piece.error)) return;
+    stats.add(stats.read, since(t));
+    if (opts.checkIr) {  // the copies replaced declarations
+      c.original.clear();
+      for (const GlobalObject &g : c.module->global_objects())
+        if (StringRef n = g.getName(); n.consume_back(st.suffix)) c.original[&g] = n.str();
+    }
+  }
   if (opts.checkIr) piece.defined = definitions(*c.module, c.original);
   c.original.clear();
   if (!compileModule(*c.module, u.backend, piece.object, piece.error) && piece.error.empty())
@@ -739,6 +763,7 @@ bool runStream(Unit &u, const std::string &self, Pool &pool) {
   if (ci.getCodeGenOpts().OptimizationLevel == 0) return refuse("-O0");
   if (!ci.createTarget()) return false;
   ci.getCodeGenOpts().DisableLLVMPasses = true;
+  ci.getCodeGenOpts().DisableLifetimeMarkers |= opts.noLifetimes;
   ci.getFrontendOpts().DisableFree = false;
   u.backend = backendOptions(ci);
   auto state = std::make_unique<StreamState>();
@@ -750,6 +775,8 @@ bool runStream(Unit &u, const std::string &self, Pool &pool) {
   h.update(u.id);
   StreamAction action;
   action.suffix = ".warp." + toHex(ArrayRef<uint8_t>(h.final()).take_front(6), true);
+  if (opts.lateCopies) action.late = &st.late;
+  st.suffix = action.suffix;
   action.emit = [&](std::unique_ptr<Chunk> c) {
     st.pieces.emplace_back();
     StreamState::Piece &piece = st.pieces.back();
@@ -760,7 +787,10 @@ bool runStream(Unit &u, const std::string &self, Pool &pool) {
       shared.reset();
     });
   };
+  bool own = frontCore && u.largest;
+  if (own) frontCore->take(pool.all());
   bool ok = ci.ExecuteAction(action);
+  if (own) frontCore->release(pool.all());
   stats.add(stats.front, since(t0));
   if (!ok) {
     st.cancel = true;
@@ -789,6 +819,7 @@ std::string checkStream(Unit &u, const std::string &self) {
   if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return "arguments";
   ci.createDiagnostics(new clang::IgnoringDiagConsumer);
   ci.getCodeGenOpts().DisableLLVMPasses = true;
+  ci.getCodeGenOpts().DisableLifetimeMarkers |= opts.noLifetimes;
   clang::EmitLLVMOnlyAction whole(&ctx);
   ci.ExecuteAction(whole);
   std::unique_ptr<Module> m = whole.takeModule();
@@ -839,6 +870,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return;
   ci.createDiagnostics(new clang::TextDiagnosticPrinter(os, &ci.getDiagnosticOpts()));
   ci.getCodeGenOpts().DisableLLVMPasses = true;
+  ci.getCodeGenOpts().DisableLifetimeMarkers |= opts.noLifetimes;
   ci.getFrontendOpts().DisableFree = false;
   clang::EmitLLVMOnlyAction action(ctx.get());
   bool ok = ci.ExecuteAction(action);
@@ -916,6 +948,9 @@ const char *usage =
     "  --warp-import=<n>                   largest function imported for inlining (default: 60)\n"
     "  --warp-stream                       compile one C file while it is parsed (experimental)\n"
     "  --warp-check-ir                     the same, and compare all IR with that of the whole file\n"
+    "  --warp-front-core                   with --warp-stream: a fast core of its own for the front end (experiment)\n"
+    "  --warp-late-copies                  with --warp-stream: other threads make the inlining copies (experiment)\n"
+    "  --warp-no-lifetimes                 IR without lifetime markers of local variables (experiment)\n"
     "  --warp-verify                       run the IR verifier on every partition\n"
     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
 
@@ -959,6 +994,9 @@ int main(int argc, char **argv) {
     else if (a.starts_with("-j")) number(a.drop_front(2), opts.jobs);
     else if (a == "--warp-time") opts.time = true;
     else if (a == "--warp-verify") opts.verify = true;
+    else if (a == "--warp-front-core") opts.frontCore = true;
+    else if (a == "--warp-late-copies") opts.lateCopies = true;
+    else if (a == "--warp-no-lifetimes") opts.noLifetimes = true;
     else if (a == "--warp-stream") opts.stream = true;
     else if (a == "--warp-check-ir") opts.stream = opts.checkIr = true;
     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
@@ -1029,6 +1067,21 @@ int main(int argc, char **argv) {
     std::vector<const char *> v;
     for (auto &s : llvmArgs) v.push_back(s.c_str());
     cl::ParseCommandLineOptions(int(v.size()), v.data());
+  }
+
+  if (opts.frontCore && opts.stream && opts.jobs > 1) {
+    frontCore.emplace();
+    std::string text;
+    if (!frontCore->find()) frontCore.reset(), text = "none to choose";
+    else text = frontCore->text();
+    if (opts.time) errs() << "clang-warp: core for the front end: " << text << "\n";
+    uint64_t most = 0;
+    Unit *big = nullptr;
+    for (Unit &u : units) {
+      uint64_t size = 0;
+      if (!u.args.empty() && !sys::fs::file_size(u.args.back(), size) && size > most) most = size, big = &u;
+    }
+    if (big) big->largest = true;
   }
 
   {
