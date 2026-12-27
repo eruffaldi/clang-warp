@@ -1,0 +1,896 @@
+// clang-ftl: a one-process, partition-parallel C/C++ compiler driver built on clang, LLVM and lld.
+//
+// Pipeline for each source file:
+//   1. clang front end -> unoptimized IR (one LLVMContext per file, files in parallel)
+//   2. planning: group functions into partitions, choose small callees to import, promote shared locals
+//   3. the module is serialized to memory once; every partition reads it lazily in its own LLVMContext,
+//      materializes only its functions and imports, then inlines, optimizes and generates code
+//   4. lld runs in the same process and reads the objects from memory (memfd)
+//
+// The partition count depends on the program, not on -j, so the output does not depend on the thread count.
+// Anything the driver does not understand is handed to the stock clang.
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "clang/Basic/DiagnosticOptions.h"
+#include "clang/Basic/TargetInfo.h"
+#include "clang/CodeGen/CodeGenAction.h"
+#include "clang/Driver/Compilation.h"
+#include "clang/Driver/Driver.h"
+#include "clang/Driver/Tool.h"
+#include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/CompilerInvocation.h"
+#include "clang/Frontend/TextDiagnosticPrinter.h"
+#include "lld/Common/Driver.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/EquivalenceClasses.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/Program.h"
+#include "llvm/Support/SHA1.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Host.h"
+
+LLD_HAS_DRIVER(elf)
+
+using namespace llvm;
+
+namespace {
+
+// ---------------------------------------------------------------- options and timing
+
+enum class Pipeline { Fast, Balanced, Full };
+
+struct Config {
+  unsigned jobs = 0;
+  Pipeline pipeline = Pipeline::Balanced;
+  bool time = false, verify = false;
+  uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
+  unsigned importLimit = 60;    // largest callee imported from another partition, same unit
+} opts;
+
+using Clock = std::chrono::steady_clock;
+double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+
+struct Stats {
+  std::mutex m;
+  double front = 0, plan = 0, write = 0, read = 0, opt = 0, codegen = 0, longest = 0;
+  uint64_t insts = 0, imported = 0;
+  unsigned parts = 0, promoted = 0;
+  void add(double &slot, double v) {
+    std::lock_guard<std::mutex> l(m);
+    slot += v;
+  }
+} stats;
+
+// ---------------------------------------------------------------- thread pool (large stacks for clang)
+
+class Pool {
+  std::mutex m;
+  std::condition_variable wake, idle;
+  std::deque<std::function<void()>> front, back;  // front ends start before partitions
+  unsigned running = 0;
+  bool stop = false;
+  std::vector<pthread_t> threads;
+
+  static void *entry(void *self) {
+    static_cast<Pool *>(self)->loop();
+    return nullptr;
+  }
+  void loop() {
+    std::unique_lock<std::mutex> l(m);
+    for (;;) {
+      wake.wait(l, [&] { return stop || !front.empty() || !back.empty(); });
+      auto &q = !front.empty() ? front : back;
+      if (q.empty()) return;
+      auto job = std::move(q.front());
+      q.pop_front();
+      ++running;
+      l.unlock();
+      job();
+      l.lock();
+      --running;
+      if (!running && front.empty() && back.empty()) idle.notify_all();
+    }
+  }
+
+public:
+  explicit Pool(unsigned n) {
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, size_t(256) << 20);
+    for (unsigned i = 0; i < n; ++i) {
+      pthread_t t;
+      if (pthread_create(&t, &a, entry, this) == 0) threads.push_back(t);
+    }
+    if (threads.empty()) report_fatal_error("clang-ftl: cannot create threads");
+  }
+  ~Pool() {
+    {
+      std::lock_guard<std::mutex> l(m);
+      stop = true;
+    }
+    wake.notify_all();
+    for (pthread_t t : threads) pthread_join(t, nullptr);
+  }
+  void add(std::function<void()> f, bool isFront) {
+    {
+      std::lock_guard<std::mutex> l(m);
+      (isFront ? front : back).push_back(std::move(f));
+    }
+    wake.notify_one();
+  }
+  void wait() {
+    std::unique_lock<std::mutex> l(m);
+    idle.wait(l, [&] { return !running && front.empty() && back.empty(); });
+  }
+};
+
+// ---------------------------------------------------------------- planning
+
+// Every global value is known by its position in the module (functions, variables, aliases). The bitcode
+// reader keeps that order, so a plan made on the original module applies to each lazily read copy.
+enum Role : uint8_t { Drop, Own, Import, Copy };
+
+struct Plan {
+  unsigned nparts = 1;
+  std::vector<std::vector<uint8_t>> role;  // [partition][global]
+  bool single = false;
+};
+
+std::vector<GlobalValue *> allGlobals(Module &m) {
+  std::vector<GlobalValue *> v;
+  for (Function &f : m) v.push_back(&f);
+  for (GlobalVariable &g : m.globals()) v.push_back(&g);
+  for (GlobalAlias &a : m.aliases()) v.push_back(&a);
+  return v;
+}
+
+struct Planner {
+  Module &m;
+  std::vector<GlobalValue *> gv;
+  DenseMap<const GlobalValue *, unsigned> id;
+  std::vector<std::vector<unsigned>> refs;     // globals a definition mentions
+  std::vector<std::vector<unsigned>> callees;  // direct calls
+  std::vector<uint32_t> weight;
+  std::vector<uint8_t> pinned;  // body holds an address-taken block: never import
+
+  explicit Planner(Module &mod) : m(mod), gv(allGlobals(mod)) {
+    for (unsigned i = 0; i < gv.size(); ++i) id[gv[i]] = i;
+    refs.resize(gv.size());
+    callees.resize(gv.size());
+    weight.assign(gv.size(), 0);
+    pinned.assign(gv.size(), 0);
+  }
+
+  void collect(const Constant *c, DenseSet<const Constant *> &seen, std::vector<unsigned> &out) {
+    SmallVector<const Constant *, 16> work{c};
+    while (!work.empty()) {
+      const Constant *x = work.pop_back_val();
+      if (!seen.insert(x).second) continue;
+      if (auto *g = dyn_cast<GlobalValue>(x)) {
+        out.push_back(id.lookup(g));
+        continue;
+      }
+      if (auto *b = dyn_cast<BlockAddress>(x)) {
+        unsigned f = id.lookup(b->getFunction());
+        pinned[f] = 1;
+        out.push_back(f);
+        continue;
+      }
+      for (const Use &u : x->operands())
+        if (auto *k = dyn_cast<Constant>(u.get())) work.push_back(k);
+    }
+  }
+
+  static bool hasBlockAddress(const Constant *c, DenseSet<const Constant *> &seen) {
+    if (!seen.insert(c).second || isa<GlobalValue>(c)) return false;
+    if (isa<BlockAddress>(c)) return true;
+    for (const Use &u : c->operands())
+      if (auto *k = dyn_cast<Constant>(u.get()))
+        if (hasBlockAddress(k, seen)) return true;
+    return false;
+  }
+
+  void scan() {
+    for (unsigned i = 0; i < gv.size(); ++i) {
+      DenseSet<const Constant *> seen;
+      if (auto *f = dyn_cast<Function>(gv[i])) {
+        if (f->isDeclaration()) continue;
+        for (const Use &u : f->operands())  // personality, prefix, prologue
+          if (auto *k = dyn_cast<Constant>(u.get())) collect(k, seen, refs[i]);
+        for (const Instruction &in : instructions(*f)) {
+          if (!in.isDebugOrPseudoInst()) ++weight[i];
+          for (const Use &u : in.operands())
+            if (auto *k = dyn_cast<Constant>(u.get())) collect(k, seen, refs[i]);
+          if (auto *cb = dyn_cast<CallBase>(&in))
+            if (const Function *t = cb->getCalledFunction())
+              if (!t->isDeclaration()) callees[i].push_back(id.lookup(t));
+        }
+      } else if (auto *v = dyn_cast<GlobalVariable>(gv[i])) {
+        if (v->hasInitializer()) collect(v->getInitializer(), seen, refs[i]);
+      } else if (auto *a = dyn_cast<GlobalAlias>(gv[i])) {
+        collect(a->getAliasee(), seen, refs[i]);
+      }
+    }
+  }
+
+  static bool isAppending(const GlobalValue *g) { return g->hasAppendingLinkage(); }
+  // Private data whose address nobody may compare: each partition can hold its own copy.
+  bool copyable(const GlobalValue *g) const {
+    auto *v = dyn_cast<GlobalVariable>(g);
+    if (!v || !v->hasInitializer() || !v->isConstant() || !v->hasLocalLinkage()) return false;
+    if (!v->hasGlobalUnnamedAddr() || v->hasComdat() || v->hasSection() || v->isThreadLocal()) return false;
+    DenseSet<const Constant *> seen;
+    return !hasBlockAddress(v->getInitializer(), seen);
+  }
+  bool importable(unsigned i) const {
+    auto *f = dyn_cast<Function>(gv[i]);
+    if (!f || f->isDeclaration() || pinned[i] || f->isInterposable()) return false;
+    if (f->hasFnAttribute(Attribute::NoInline) || f->hasOptNone() || f->isVarArg()) return false;
+    if (f->hasFnAttribute(Attribute::Naked) || f->hasSection()) return false;
+    return true;
+  }
+
+  Plan run(StringRef uniq) {
+    Plan p;
+    scan();
+    uint64_t total = 0;
+    for (uint32_t w : weight) total += w;
+    {
+      std::lock_guard<std::mutex> l(stats.m);
+      stats.insts += total;
+    }
+    p.nparts = unsigned(std::clamp<uint64_t>((total + opts.partWeight / 2) / opts.partWeight, 1, 128));
+    // Module-level assembly can name any local symbol, and ifunc resolvers must stay with their users.
+    if (p.nparts == 1 || !m.getModuleInlineAsm().empty() || !m.ifunc_empty()) {
+      p.nparts = 1, p.single = true;
+      return p;
+    }
+
+    // Groups that cannot be split.
+    unsigned n = unsigned(gv.size());
+    std::vector<unsigned> parent(n);
+    for (unsigned i = 0; i < n; ++i) parent[i] = i;
+    std::function<unsigned(unsigned)> find = [&](unsigned x) {
+      while (parent[x] != x) x = parent[x] = parent[parent[x]];
+      return x;
+    };
+    auto join = [&](unsigned a, unsigned b) {
+      a = find(a), b = find(b);
+      if (a != b) parent[std::max(a, b)] = std::min(a, b);
+    };
+    DenseMap<const Comdat *, unsigned> comdats;
+    std::optional<unsigned> appending;
+    std::vector<uint8_t> copy(n, 0);
+    for (unsigned i = 0; i < n; ++i) {
+      copy[i] = copyable(gv[i]);
+      if (const Comdat *c = gv[i]->getComdat()) {
+        auto [it, fresh] = comdats.try_emplace(c, i);
+        if (!fresh) join(it->second, i);
+      }
+      if (auto *a = dyn_cast<GlobalAlias>(gv[i])) {
+        if (const GlobalObject *o = a->getAliaseeObject()) join(i, id.lookup(o));
+      }
+      if (isAppending(gv[i])) {
+        if (appending) join(*appending, i);
+        else appending = i;
+        // llvm.used and friends must see definitions
+        if (gv[i]->getName().starts_with("llvm.used") || gv[i]->getName().starts_with("llvm.compiler.used"))
+          for (unsigned r : refs[i]) join(i, r);
+      }
+      if (auto *v = dyn_cast<GlobalVariable>(gv[i]); v && v->hasInitializer()) {
+        DenseSet<const Constant *> seen;
+        if (hasBlockAddress(v->getInitializer(), seen))
+          for (unsigned r : refs[i])
+            if (pinned[r]) join(i, r);
+      }
+      if (isa<Function>(gv[i]))  // a block address used in another function
+        for (unsigned r : refs[i])
+          if (pinned[r] && r != i) join(i, r);
+    }
+    // A local function with one caller belongs with that caller: it will be inlined there.
+    std::vector<int> user(n, -1);
+    std::vector<uint32_t> uses(n, 0);
+    for (unsigned i = 0; i < n; ++i)
+      for (unsigned r : refs[i]) ++uses[r], user[r] = int(i);
+    for (unsigned i = 0; i < n; ++i)
+      if (gv[i]->hasLocalLinkage() && uses[i] == 1 && !copy[i] && isa<Function>(gv[i])
+          && isa<Function>(gv[user[i]]) && weight[i] < opts.partWeight / 8)
+        join(i, unsigned(user[i]));
+
+    // Source order keeps neighbours (and their shared static helpers) together.
+    std::vector<uint64_t> groupWeight(n, 0);
+    for (unsigned i = 0; i < n; ++i) groupWeight[find(i)] += weight[i];
+    std::vector<int> part(n, -1);
+    uint64_t target = total / p.nparts + 1, acc = 0;
+    int cur = 0;
+    for (unsigned i = 0; i < n; ++i) {
+      unsigned g = find(i);
+      if (part[g] < 0) {
+        if (groupWeight[g]) {
+          if (acc && acc + groupWeight[g] / 2 > target) ++cur, acc = 0;
+          acc += groupWeight[g];
+        }
+        part[g] = cur;
+      }
+      part[i] = part[g];
+    }
+    // Data has no weight of its own: put it with its first user.
+    for (unsigned i = 0; i < n; ++i)
+      for (unsigned r : refs[i])
+        if (isa<GlobalVariable>(gv[r]) && find(r) == r && groupWeight[r] == 0 && uses[r] == 1 && part[r] != part[i]) {
+          bool alone = !gv[r]->hasComdat() && !isAppending(gv[r]);
+          if (alone) {
+            bool shared = false;
+            for (unsigned k = r + 1; k < n && !shared; ++k) shared = parent[k] == r;
+            if (!shared) part[r] = part[i];
+          }
+        }
+    p.nparts = unsigned(cur) + 1;
+
+    // Roles, imports, and which locals are seen from another partition.
+    p.role.assign(p.nparts, std::vector<uint8_t>(n, Drop));
+    for (unsigned i = 0; i < n; ++i) {
+      if (gv[i]->isDeclaration() || copy[i]) continue;
+      if (gv[i]->hasAvailableExternallyLinkage()) continue;
+      p.role[part[i]][i] = Own;
+    }
+    std::vector<uint8_t> crossed(n, 0);
+    uint64_t imported = 0;
+    for (unsigned k = 0; k < p.nparts; ++k) {
+      auto &role = p.role[k];
+      std::vector<std::pair<unsigned, float>> work;
+      std::vector<float> best(n, 0.f);
+      for (unsigned i = 0; i < n; ++i)
+        if (role[i] == Own) work.push_back({i, float(opts.importLimit)});
+      while (!work.empty()) {
+        auto [i, limit] = work.back();
+        work.pop_back();
+        for (unsigned c : callees[i]) {
+          bool must = cast<Function>(gv[c])->hasFnAttribute(Attribute::AlwaysInline);
+          if (role[c] == Own || !importable(c) || (weight[c] > limit && !must)) continue;
+          if (best[c] >= limit) continue;
+          best[c] = limit;
+          if (role[c] != Import) role[c] = Import, imported += weight[c];
+          work.push_back({c, limit * 0.7f});
+        }
+      }
+      // everything the kept bodies mention, through private data copied along
+      std::vector<unsigned> scanq;
+      std::vector<uint8_t> seen(n, 0);
+      for (unsigned i = 0; i < n; ++i)
+        if (role[i] != Drop) scanq.push_back(i), seen[i] = 1;
+      while (!scanq.empty()) {
+        unsigned i = scanq.back();
+        scanq.pop_back();
+        for (unsigned r : refs[i]) {
+          if (role[r] == Own || seen[r]) continue;
+          seen[r] = 1;
+          if (copy[r]) {
+            role[r] = Copy;
+            scanq.push_back(r);
+          } else {
+            crossed[r] = 1;
+          }
+        }
+      }
+      for (unsigned i = 0; i < n; ++i)
+        if (role[i] == Import) crossed[i] = 1;
+    }
+    unsigned promoted = 0;
+    for (unsigned i = 0; i < n; ++i) {
+      if (!crossed[i] || gv[i]->isDeclaration()) continue;
+      if (gv[i]->hasLocalLinkage()) {
+        gv[i]->setName((gv[i]->hasName() ? gv[i]->getName() : "anon") + ".ftl." + uniq + "." + Twine(i));
+        gv[i]->setLinkage(GlobalValue::ExternalLinkage);
+        gv[i]->setVisibility(GlobalValue::HiddenVisibility);
+        gv[i]->setDSOLocal(true);
+        ++promoted;
+      } else if (gv[i]->hasLinkOnceODRLinkage()) {
+        gv[i]->setLinkage(GlobalValue::WeakODRLinkage);  // the owner must emit it
+      } else if (gv[i]->hasLinkOnceAnyLinkage()) {
+        gv[i]->setLinkage(GlobalValue::WeakAnyLinkage);
+      }
+    }
+    std::lock_guard<std::mutex> l(stats.m);
+    stats.promoted += promoted;
+    stats.imported += imported;
+    return p;
+  }
+};
+
+// Turns a lazily read copy of the module into partition k.
+Error cutPartition(Module &m, const std::vector<uint8_t> &role) {
+  std::vector<GlobalValue *> gv = allGlobals(m);
+  if (gv.size() != role.size()) return createStringError(inconvertibleErrorCode(), "partition plan does not match");
+  for (unsigned i = 0; i < gv.size(); ++i)
+    if (auto *f = dyn_cast<Function>(gv[i]); f && (role[i] == Own || role[i] == Import))
+      if (Error e = f->materialize()) return e;
+  for (unsigned i = 0; i < gv.size(); ++i) {
+    if (auto *f = dyn_cast<Function>(gv[i])) {
+      if (role[i] == Own || (f->isDeclaration() && !f->isMaterializable())) continue;
+      if (role[i] == Import) {
+        f->setComdat(nullptr);
+        f->setLinkage(GlobalValue::AvailableExternallyLinkage);
+      } else {
+        f->deleteBody();
+        f->setComdat(nullptr);
+        f->clearMetadata();
+      }
+    } else if (auto *v = dyn_cast<GlobalVariable>(gv[i])) {
+      if (role[i] != Drop || !v->hasInitializer() || v->hasAvailableExternallyLinkage()) continue;
+      if (v->hasAppendingLinkage()) {
+        v->eraseFromParent();
+        continue;
+      }
+      v->setInitializer(nullptr);
+      v->setLinkage(GlobalValue::ExternalLinkage);
+      v->setComdat(nullptr);
+      v->clearMetadata();
+    } else if (auto *a = dyn_cast<GlobalAlias>(gv[i])) {
+      if (role[i] != Drop) continue;
+      GlobalValue *d;
+      if (auto *ft = dyn_cast<FunctionType>(a->getValueType()))
+        d = Function::Create(ft, GlobalValue::ExternalLinkage, a->getAddressSpace(), "", &m);
+      else
+        d = new GlobalVariable(m, a->getValueType(), false, GlobalValue::ExternalLinkage, nullptr, "", nullptr,
+                               a->getThreadLocalMode(), a->getAddressSpace());
+      d->setVisibility(a->getVisibility());
+      d->setDSOLocal(a->isDSOLocal());
+      d->takeName(a);
+      a->replaceAllUsesWith(d);
+      a->eraseFromParent();
+    }
+  }
+  return m.materializeAll();
+}
+
+// ---------------------------------------------------------------- back end
+
+struct BackendOptions {
+  std::string triple, cpu, features;
+  TargetOptions target;
+  std::optional<Reloc::Model> reloc;
+  std::optional<CodeModel::Model> code;
+  CodeGenOptLevel level = CodeGenOptLevel::Aggressive;
+  unsigned opt = 3, size = 0;
+  bool simplifyLibCalls = true;
+};
+
+BackendOptions backendOptions(clang::CompilerInstance &ci) {
+  const clang::CodeGenOptions &cg = ci.getCodeGenOpts();
+  const clang::LangOptions &lo = ci.getLangOpts();
+  const clang::TargetOptions &to = ci.getTargetOpts();
+  BackendOptions b;
+  b.triple = to.Triple;
+  b.cpu = to.CPU;
+  b.features = join(to.Features.begin(), to.Features.end(), ",");
+  b.opt = cg.OptimizationLevel;
+  b.size = cg.OptimizeSize;
+  b.simplifyLibCalls = cg.SimplifyLibCalls;
+  b.reloc = cg.RelocationModel;
+  if (cg.CodeModel == "large") b.code = CodeModel::Large;
+  else if (cg.CodeModel == "medium") b.code = CodeModel::Medium;
+  else if (cg.CodeModel == "kernel") b.code = CodeModel::Kernel;
+  b.level = b.opt == 0 ? CodeGenOptLevel::None : b.opt == 1 ? CodeGenOptLevel::Less
+          : b.opt == 2 ? CodeGenOptLevel::Default : CodeGenOptLevel::Aggressive;
+  TargetOptions &t = b.target;
+  t.UseInitArray = cg.UseInitArray;
+  t.FunctionSections = cg.FunctionSections;
+  t.DataSections = cg.DataSections;
+  t.UniqueSectionNames = cg.UniqueSectionNames;
+  t.EmulatedTLS = cg.EmulatedTLS;
+  t.NoZerosInBSS = cg.NoZeroInitializedInBSS;
+  t.EmitStackSizeSection = cg.StackSizeSection;
+  t.EmitAddrsig = false;
+  t.UnsafeFPMath = lo.AllowFPReassoc && lo.AllowRecip && lo.NoSignedZero && lo.ApproxFunc
+                   && lo.getDefaultFPContractMode() == clang::LangOptions::FPM_Fast;
+  t.ApproxFuncFPMath = lo.ApproxFunc;
+  t.NoInfsFPMath = lo.NoHonorInfs;
+  t.NoNaNsFPMath = lo.NoHonorNaNs;
+  t.NoSignedZerosFPMath = lo.NoSignedZero;
+  t.AllowFPOpFusion = lo.getDefaultFPContractMode() == clang::LangOptions::FPM_Fast ? FPOpFusion::Fast
+                                                                                   : FPOpFusion::Standard;
+  t.DebuggerTuning = cg.getDebuggerTuning();
+  t.MCOptions.ABIName = to.ABI;
+  t.MCOptions.AsmVerbose = false;
+  return b;
+}
+
+const char *fastPipeline =
+    "always-inline,function(sroa,early-cse,simplifycfg),cgscc(inline,function(sroa,early-cse,simplifycfg)),"
+    "elim-avail-extern,globaldce,function(instcombine<no-verify-fixpoint>,simplifycfg)";
+const char *balancedPipeline =
+    "always-inline,function(sroa,early-cse,simplifycfg),"
+    "cgscc(inline,function(sroa,early-cse<memssa>,simplifycfg)),elim-avail-extern,globaldce,"
+    "function(instcombine<no-verify-fixpoint>,simplifycfg,loop-mssa(loop-rotate,licm),gvn,dse,adce,simplifycfg)";
+
+bool compileModule(Module &m, const BackendOptions &b, SmallVectorImpl<char> &object, std::string &error) {
+  auto t0 = Clock::now();
+  const Target *target = TargetRegistry::lookupTarget(b.triple, error);
+  if (!target) return false;
+  std::unique_ptr<TargetMachine> tm(
+      target->createTargetMachine(b.triple, b.cpu, b.features, b.target, b.reloc, b.code, b.level));
+  m.setDataLayout(tm->createDataLayout());
+  TargetLibraryInfoImpl tlii{Triple(b.triple)};
+  if (!b.simplifyLibCalls) tlii.disableAllFunctions();
+
+  {
+    PipelineTuningOptions pto;
+    pto.LoopVectorization = pto.SLPVectorization = b.opt > 1 && b.size < 2;
+    PassBuilder pb(tm.get(), pto);
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    fam.registerPass([&] { return TargetLibraryAnalysis(tlii); });
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    ModulePassManager mpm;
+    if (b.opt == 0) {
+      mpm = pb.buildO0DefaultPipeline(OptimizationLevel::O0);
+    } else if (opts.pipeline == Pipeline::Full) {
+      OptimizationLevel l = b.size == 2 ? OptimizationLevel::Oz : b.size == 1 ? OptimizationLevel::Os
+                          : b.opt == 1  ? OptimizationLevel::O1 : b.opt == 2  ? OptimizationLevel::O2
+                                                                              : OptimizationLevel::O3;
+      mpm = pb.buildPerModuleDefaultPipeline(l);
+    } else {
+      // Coroutines and the like need passes that only the standard pipeline has.
+      bool coroutines = m.getFunction("llvm.coro.begin") != nullptr;
+      if (coroutines) mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1);
+      else if (Error e = pb.parsePassPipeline(mpm, opts.pipeline == Pipeline::Fast ? fastPipeline : balancedPipeline)) {
+        error = toString(std::move(e));
+        return false;
+      }
+    }
+    mpm.run(m, mam);
+  }
+  auto t1 = Clock::now();
+  if (opts.verify) {
+    raw_string_ostream os(error);
+    if (verifyModule(m, &os)) return false;
+  }
+  raw_svector_ostream out(object);
+  legacy::PassManager pm;
+  pm.add(new TargetLibraryInfoWrapperPass(tlii));
+  if (tm->addPassesToEmitFile(pm, out, nullptr, CodeGenFileType::ObjectFile, /*DisableVerify=*/true)) {
+    error = "the target cannot write object files";
+    return false;
+  }
+  pm.run(m);
+  stats.add(stats.opt, std::chrono::duration<double>(t1 - t0).count());
+  stats.add(stats.codegen, since(t1));
+  return true;
+}
+
+// ---------------------------------------------------------------- one source file
+
+struct Unit {
+  std::vector<const char *> args;  // cc1 arguments
+  std::string output;              // the object file the driver planned
+  std::string id;                  // names this file among those that may be linked together
+  std::string diagnostics;
+  bool ok = false;
+  BackendOptions backend;
+  SmallVector<char, 0> bitcode;
+  Plan plan;
+  std::vector<SmallVector<char, 0>> objects;
+  std::vector<std::string> errors;
+};
+
+void runPartition(Unit &u, unsigned k) {
+  auto t = Clock::now();
+  LLVMContext ctx;
+  ctx.setDiscardValueNames(true);
+  MemoryBufferRef buf(StringRef(u.bitcode.data(), u.bitcode.size()), "unit");
+  auto mod = getLazyBitcodeModule(buf, ctx, /*ShouldLazyLoadMetadata=*/true);
+  if (!mod) {
+    u.errors[k] = toString(mod.takeError());
+    return;
+  }
+  Error e = u.plan.single ? (*mod)->materializeAll() : cutPartition(**mod, u.plan.role[k]);
+  if (e) {
+    u.errors[k] = toString(std::move(e));
+    return;
+  }
+  stats.add(stats.read, since(t));
+  if (!compileModule(**mod, u.backend, u.objects[k], u.errors[k]) && u.errors[k].empty())
+    u.errors[k] = "code generation failed";
+  double took = since(t);
+  std::lock_guard<std::mutex> l(stats.m);
+  stats.longest = std::max(stats.longest, took);
+}
+
+void runUnit(Unit &u, const std::string &self, Pool &pool) {
+  auto t0 = Clock::now();
+  raw_string_ostream os(u.diagnostics);
+  auto ctx = std::make_unique<LLVMContext>();
+  ctx->setDiscardValueNames(true);
+  clang::CompilerInstance ci;
+  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
+  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
+  auto *early = new clang::TextDiagnosticPrinter(os, dopts.get());
+  clang::DiagnosticsEngine diags(ids, dopts, early);
+  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return;
+  ci.createDiagnostics(new clang::TextDiagnosticPrinter(os, &ci.getDiagnosticOpts()));
+  ci.getCodeGenOpts().DisableLLVMPasses = true;
+  ci.getFrontendOpts().DisableFree = false;
+  clang::EmitLLVMOnlyAction action(ctx.get());
+  bool ok = ci.ExecuteAction(action);
+  std::unique_ptr<Module> m = action.takeModule();
+  if (!ok || !m) return;
+  u.backend = backendOptions(ci);
+  double front = since(t0);
+
+  auto t1 = Clock::now();
+  SHA1 h;
+  h.update(m->getSourceFileName());
+  h.update(u.id);  // stable: never the random name of a temporary file
+  std::string uniq = toHex(ArrayRef<uint8_t>(h.final()).take_front(6), true);
+  u.plan = Planner(*m).run(uniq);
+  double plan = since(t1);
+  unsigned n = u.plan.nparts;
+  u.objects.resize(n);
+  u.errors.resize(n);
+  {
+    std::lock_guard<std::mutex> l(stats.m);
+    stats.front += front, stats.plan += plan, stats.parts += n;
+  }
+  u.ok = true;
+  if (u.plan.single) {  // no split: keep going in this context
+    if (!compileModule(*m, u.backend, u.objects[0], u.errors[0]) && u.errors[0].empty())
+      u.errors[0] = "code generation failed";
+    return;
+  }
+  auto t2 = Clock::now();
+  {
+    BitcodeWriter w(u.bitcode);
+    w.writeModule(*m, /*ShouldPreserveUseListOrder=*/false);
+    w.writeSymtab();
+    w.writeStrtab();
+  }
+  stats.add(stats.write, since(t2));
+  for (unsigned k = 0; k < n; ++k) pool.add([&u, k] { runPartition(u, k); }, false);
+}
+
+// ---------------------------------------------------------------- linking
+
+int memoryFile(ArrayRef<char> data) {
+  int fd = memfd_create("clang-ftl", 0);
+  for (size_t at = 0; fd >= 0 && at < data.size();) {
+    ssize_t w = write(fd, data.data() + at, data.size() - at);
+    if (w <= 0) return close(fd), -1;
+    at += size_t(w);
+  }
+  return fd;
+}
+std::string fdPath(int fd) { return "/proc/self/fd/" + std::to_string(fd); }
+
+bool linkInProcess(ArrayRef<const char *> args) {
+  lld::Result r = lld::lldMain(args, outs(), errs(), {{lld::Gnu, &lld::elf::link}});
+  return r.retCode == 0;
+}
+
+[[noreturn]] void runStockClang(const std::string &clang, ArrayRef<const char *> args, StringRef why) {
+  if (opts.time) errs() << "clang-ftl: using stock clang: " << why << "\n";
+  errs().flush();
+  std::vector<char *> argv{const_cast<char *>(clang.c_str())};
+  for (const char *a : args) argv.push_back(const_cast<char *>(a));
+  argv.push_back(nullptr);
+  execv(clang.c_str(), argv.data());
+  errs() << "clang-ftl: cannot run " << clang << "\n";
+  _exit(127);
+}
+
+const char *usage =
+    "clang-ftl [clang options] <files>\n"
+    "  -j <n>                              threads (default: all cores)\n"
+    "  --ftl-pipeline=fast|balanced|full   optimizer passes (default: balanced; full = clang's own)\n"
+    "  --ftl-time                          phase times on standard error\n"
+    "  --ftl-partition=<n>                 IR instructions per partition (default: 14000)\n"
+    "  --ftl-import=<n>                    largest function imported for inlining (default: 60)\n"
+    "  --ftl-verify                        run the IR verifier on every partition\n"
+    "Every other option is clang's. Run it as clang-ftl++ to link the C++ library.\n";
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  auto start = Clock::now();
+  InitLLVM init(argc, argv);
+  InitializeNativeTarget();
+  InitializeNativeTargetAsmPrinter();
+  InitializeNativeTargetAsmParser();
+
+  std::vector<const char *> user;
+  bool isCxx = StringRef(argv[0]).ends_with("++");
+  auto number = [](StringRef s, auto &out) {
+    if (s.getAsInteger(10, out) || out == 0) {
+      errs() << "clang-ftl: bad number '" << s << "'\n";
+      exit(2);
+    }
+  };
+  for (int i = 1; i < argc; ++i) {
+    StringRef a = argv[i];
+    if (a == "--ftl-help") return outs() << usage, 0;
+    if (a == "-j" && i + 1 < argc) number(argv[++i], opts.jobs);
+    else if (a.starts_with("-j")) number(a.drop_front(2), opts.jobs);
+    else if (a == "--ftl-time") opts.time = true;
+    else if (a == "--ftl-verify") opts.verify = true;
+    else if (a.consume_front("--ftl-partition=")) number(a, opts.partWeight);
+    else if (a.consume_front("--ftl-import=")) number(a, opts.importLimit);
+    else if (a.consume_front("--ftl-pipeline=")) {
+      if (a == "fast") opts.pipeline = Pipeline::Fast;
+      else if (a == "balanced") opts.pipeline = Pipeline::Balanced;
+      else if (a == "full") opts.pipeline = Pipeline::Full;
+      else return errs() << "clang-ftl: unknown pipeline '" << a << "'\n", 2;
+    } else user.push_back(argv[i]);
+  }
+  if (!opts.jobs) opts.jobs = std::max(1u, std::thread::hardware_concurrency());
+
+  const char *dir = std::getenv("CLANG_FTL_LLVM");
+  std::string clang = std::string(dir ? dir : CLANG_FTL_LLVM_DIR) + "/bin/" + (isCxx ? "clang++" : "clang");
+
+  // The stock driver plans the work: cc1 jobs and the link line.
+  std::vector<const char *> args{clang.c_str()};
+  if (isCxx) args.push_back("--driver-mode=g++");
+  args.insert(args.end(), user.begin(), user.end());
+  args.push_back("-fuse-ld=lld");
+  args.push_back("-Qunused-arguments");
+  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
+  dopts->ShowColors = errs().has_colors();
+  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
+  clang::DiagnosticsEngine diags(ids, dopts, new clang::TextDiagnosticPrinter(errs(), dopts.get()));
+  clang::driver::Driver driver(clang, sys::getDefaultTargetTriple(), diags);
+  driver.setCheckInputsExist(true);
+  std::unique_ptr<clang::driver::Compilation> comp(driver.BuildCompilation(args));
+  if (!comp || diags.hasErrorOccurred()) return 1;
+
+  std::deque<Unit> units;
+  const clang::driver::Command *link = nullptr;
+  for (const clang::driver::Command &job : comp->getJobs()) {
+    StringRef tool = job.getCreator().getName();
+    if (tool == "clang" && !link) {
+      const auto &a = job.getArguments();
+      if (a.empty() || StringRef(a[0]) != "-cc1") runStockClang(clang, user, "unknown compile step");
+      Unit u;
+      bool object = false, plain = true;
+      for (size_t i = 1; i < a.size(); ++i) {
+        StringRef s = a[i];
+        object |= s == "-emit-obj";
+        plain &= !s.starts_with("-fsanitize") && !s.starts_with("-fprofile") && !s.starts_with("-flto")
+              && !s.starts_with("-split-dwarf") && !s.starts_with("-fembed-") && !s.starts_with("-fxray");
+        if (s == "-o" && i + 1 < a.size()) u.output = a[i + 1];
+        u.args.push_back(a[i]);
+      }
+      if (!object || !plain || u.output.empty() || u.output == "-")
+        runStockClang(clang, user, "an option or output this driver does not handle");
+      units.push_back(std::move(u));
+    } else if (job.getCreator().isLinkJob() && !link) {
+      link = &job;
+    } else {
+      runStockClang(clang, user, "a step this driver does not handle");
+    }
+  }
+  if (units.empty()) runStockClang(clang, user, "nothing to compile");
+  if (link && !StringRef(link->getExecutable()).contains("lld")) runStockClang(clang, user, "another linker");
+
+  for (size_t i = 0; i < units.size(); ++i) units[i].id = link ? std::to_string(i) : units[i].output;
+
+  // -mllvm options are process-wide in LLVM: accept them only when every file has the same ones.
+  std::vector<std::string> llvmArgs{"clang-ftl"};
+  for (size_t i = 0; i < units[0].args.size(); ++i)
+    if (StringRef(units[0].args[i]) == "-mllvm" && i + 1 < units[0].args.size()) llvmArgs.push_back(units[0].args[i + 1]);
+  if (llvmArgs.size() > 1) {
+    std::vector<const char *> v;
+    for (auto &s : llvmArgs) v.push_back(s.c_str());
+    cl::ParseCommandLineOptions(int(v.size()), v.data());
+  }
+
+  {
+    Pool pool(opts.jobs);
+    for (Unit &u : units) pool.add([&u, &clang, &pool] { runUnit(u, clang, pool); }, true);
+    pool.wait();
+  }
+  double compiled = since(start);
+
+  bool failed = false;
+  for (Unit &u : units) {
+    errs() << u.diagnostics;
+    failed |= !u.ok;
+    for (const std::string &e : u.errors)
+      if (!e.empty()) errs() << "clang-ftl: error: " << e << "\n", failed = true;
+  }
+  auto cleanup = [&] { comp->CleanupFileList(comp->getTempFiles()); };
+  if (failed) return cleanup(), 1;
+
+  auto t = Clock::now();
+  bool ok = true;
+  std::vector<std::vector<std::string>> paths(units.size());
+  for (size_t i = 0; i < units.size(); ++i) {
+    Unit &u = units[i];
+    if (!link && u.objects.size() == 1) {
+      std::error_code ec;
+      raw_fd_ostream f(u.output, ec);
+      if (ec) return errs() << "clang-ftl: " << u.output << ": " << ec.message() << "\n", cleanup(), 1;
+      f.write(u.objects[0].data(), u.objects[0].size());
+      continue;
+    }
+    for (auto &o : u.objects) {
+      int fd = memoryFile(o);
+      if (fd < 0) return errs() << "clang-ftl: out of memory for objects\n", cleanup(), 1;
+      paths[i].push_back(fdPath(fd));
+      o = SmallVector<char, 0>();
+    }
+    if (!link) {  // -c: one relocatable object from the partitions
+      std::vector<const char *> v{"ld.lld", "-r", "-o", u.output.c_str()};
+      for (auto &p : paths[i]) v.push_back(p.c_str());
+      ok &= linkInProcess(v);
+    }
+  }
+  if (link) {
+    std::vector<const char *> v{"ld.lld"};
+    std::string threads = "--threads=" + std::to_string(std::min(opts.jobs, 16u));
+    v.push_back(threads.c_str());
+    for (const char *a : link->getArguments()) {
+      bool ours = false;
+      for (size_t i = 0; i < units.size() && !ours; ++i)
+        if (units[i].output == a) {
+          ours = true;
+          for (auto &p : paths[i]) v.push_back(p.c_str());
+        }
+      if (!ours) v.push_back(a);
+    }
+    ok = linkInProcess(v);
+  }
+  cleanup();
+  if (opts.time) {
+    errs() << format("clang-ftl: %u files, %llu IR instructions, %u partitions, %u locals shared, "
+                     "%llu instructions imported (%.0f%%), %u threads\n",
+                     unsigned(units.size()), (unsigned long long)stats.insts, stats.parts, stats.promoted,
+                     (unsigned long long)stats.imported, 100.0 * stats.imported / std::max<uint64_t>(stats.insts, 1),
+                     opts.jobs)
+           << format("  front end %7.3f s   (thread time, all files)\n", stats.front)
+           << format("  plan      %7.3f s\n  serialize %7.3f s\n", stats.plan, stats.write)
+           << format("  read      %7.3f s\n  optimize  %7.3f s\n  codegen   %7.3f s\n", stats.read, stats.opt,
+                     stats.codegen)
+           << format("  longest partition %.3f s\n", stats.longest)
+           << format("  link      %7.3f s   (wall)\n  total     %7.3f s   (wall; compiled by %.3f s)\n", since(t),
+                     since(start), compiled);
+  }
+  errs().flush();
+  outs().flush();
+  _exit(ok ? 0 : 1);
+}
