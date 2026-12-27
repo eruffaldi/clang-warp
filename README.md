@@ -107,7 +107,7 @@ clang and `stream` 7.4% more.
 
 More threads would not help here. When 22 separate one-thread builds run at once, the processor finishes one SQLite
 every 1.4 s, about what one build with 22 threads takes: only less work makes it faster, and the optimized LLVM is that.
-The measurements are in [TODO.md](TODO.md); `bench/threads.sh` and `bench/scaling.sh` repeat them.
+The measurements are in [test_history.md](test_history.md); `bench/threads.sh` and `bench/scaling.sh` repeat them.
 
 ## Checks
 
