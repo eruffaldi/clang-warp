@@ -59,7 +59,8 @@ module in a new `LLVMContext`. Nothing is written or read back.
 - Plain C only. C++, `-g`, `-O0`, aliases, file-scope assembly and some `always_inline` functions use the usual way.
 
 SQLite on 2 threads takes about 10% less than in the usual way. `speedtest1` runs 7.4% more instructions than with clang
-`-O3`, against 6.6% in the usual way. With 22 threads a simulation from the measured chunks gives about 25% less.
+`-O3`, against 6.6% in the usual way. On a 22-thread
+laptop it was 9% slower in one benchmark and 15 to 23% faster in two others, and 24% faster with the optimized LLVM below.
 A different scheme that parses in parallel is described in [alternative/](alternative/frontend-parallel.md).
 
 ## An optimized LLVM
@@ -73,6 +74,8 @@ about two hours on 2 threads and 10 GB of disk.
 | usual way | 6.26 s | 4.99 s |
 | `--warp-stream` | 5.77 s | 4.64 s |
 | `--warp-pipeline=full` | 9.42 s | 7.38 s |
+
+On 22 threads it saves more: see the results.
 
 SQLite is not in the profile. The object code for it is the same, byte for byte, apart from the version text.
 
@@ -88,19 +91,23 @@ SQLite is not in the profile. The object code for it is the same, byte for byte,
 
 `docker run --rm clang-warp`, `-O3 -march=haswell`, December 2026. "Program" is `speedtest1` time against clang.
 
-| SQLite 3.47.2 | Core Ultra 9 185H, 22 threads, WSL | Program | Xeon 2.3 GHz, 2 threads | Program |
-|---|---|---|---|---|
-| gcc-14 | 22.44 s | -1.3% | 26.53 s | +1.7% |
-| clang 18 | 15.94 s | | 18.03 s | |
-| clang-warp full | 2.51 s (6.4x) | +1.5% | 8.17 s (2.2x) | +3.9% |
-| clang-warp balanced | 1.95 s (8.2x) | +1.9% | 5.59 s (3.2x) | +4.2% |
-| clang-warp fast | 1.97 s (8.1x) | +5.6% | 4.37 s (4.1x) | +7.4% |
-| FTLC 0.4.25 | 0.33 s (49x) | +1.3% | 0.73 s (25x) | +1.7% |
+| SQLite 3.47.2 | Core Ultra 9 185H, 22 threads, WSL | With the optimized LLVM | Program |
+|---|---|---|---|
+| gcc-14 | 22.30 s | | -2.7%, +0.8% |
+| clang 18 | 16.30 s | | |
+| clang-warp full | 2.19 s (7.4x) | 1.59 s (10.3x) | -2.1%, -5.0% |
+| clang-warp balanced | 1.76 s (9.3x) | 1.36 s (12.0x) | +9.7%, -1.3% |
+| clang-warp stream | 1.92 s (8.5x) | 1.04 s (15.8x) | +4.8%, -1.3% |
+| clang-warp fast | 2.14 s (7.6x) | 1.17 s (14.0x) | +3.6%, +1.0% |
+| FTLC 0.4.25 | 0.34 s (47x) | | +2.3%, -1.9% |
 
-These results are from the first version. Its build with 22 threads was as long as its critical path: the serial
-front end (0.7 s) plus the longest partition (1.2 s). That partition held `sqlite3VdbeExec` and the 89 functions
-that only it called; the planner now lets just the small ones follow a huge caller, which cuts the longest
-partition from about 1.2 s to 0.5 s on the 2-thread machine. The 22-thread results have not been measured again.
+"Program" has the values of the two runs. An optimized LLVM makes the same SQLite code, so their difference is noise: on
+this machine a few percent mean nothing. Counting instructions on the 2-thread machine, `balanced` runs 6.6% more than
+clang and `stream` 7.4% more.
+
+More threads would not help here. When 22 separate one-thread builds run at once, the processor finishes one SQLite
+every 1.4 s, about what one build with 22 threads takes: only less work makes it faster, and the optimized LLVM is that.
+The measurements are in [TODO.md](TODO.md); `bench/threads.sh` and `bench/scaling.sh` repeat them.
 
 ## Checks
 

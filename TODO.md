@@ -35,9 +35,9 @@ Core Ultra 9 185H, WSL. Everything below was measured on 2 threads; the figures 
   docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/scaling.sh
   ```
   
-  Measured (R3)
-
-
+  Measured (R3): the processor. Separate builds slow down even more than threads: 8.1 CPU seconds for each SQLite alone,
+  25.5 with 22 at once, against 12.3 to 18.8 with 22 threads. The system time stays low. 22 separate builds give one
+  SQLite every 1.4 s, so splitting the work better cannot gain much: there must be less work.
 - [X] **LLVM optimized with a profile (PGO).** Expected: about 0.8 s with `--warp-stream`. On 2 threads it saves about
   20%. It builds LLVM twice and needs 10 GB of disk; `Dockerfile.pgo` has not been run from start to end yet.
 
@@ -45,11 +45,12 @@ Core Ultra 9 185H, WSL. Everything below was measured on 2 threads; the figures 
   docker build -t clang-warp-pgo -f Dockerfile.pgo . && docker run --rm clang-warp-pgo
   ```
 
-  Result R4
-
+  Measured (R4): 1.04 s with `--warp-stream` (1.92 s in R1, 1.55 to 1.67 s in R2 and R3), 1.36 s in the default mode
+  (1.76 s), 1.59 s with `full` (2.19 s). More than the 20% seen on 2 threads. All results and tests are right, and
+  `Dockerfile.pgo` works from start to end.
 - [ ] Extra: **link-time optimization of LLVM**, on top of the profile. Not written or tried yet: too slow to build on
   2 threads.
-- [ ] Write the measured times in the README, in place of the estimates.
+- [x] Write the measured times in the README, in place of the estimates.
 
 For comparison, on the same machine: clang 15.94 s, FTLC 0.33 s.
 
@@ -59,7 +60,9 @@ For comparison, on the same machine: clang 15.94 s, FTLC 0.33 s.
   goes into the copies of small functions that each chunk needs for inlining, work that the usual mode does later, on
   the other threads. Giving clang only the small functions that a chunk mentions, instead of all of them, produced
   identical object code and no measurable gain, so it was dropped.
-- [ ] Only if the 22-thread measurements show that the front end is the limit: let the other threads import those copies.
+- [x] Let the other threads import those copies: not worth it, as R3 shows that moving work does not help.
+- [ ] Make `--warp-stream` the default for the files it can handle? With the optimized LLVM it is 24% faster on SQLite and
+  3% slower on Lua, whose 33 files already compile in parallel.
 - [ ] A cache of compiled partitions, for rebuilds after an edit.
 
 # Result R1
