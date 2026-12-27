@@ -33,6 +33,17 @@ with settings that LLVM already has, without changing its code generator?
 - **Single switches.** On their own they save 0 to 9% of code generation: the scheduler, post-allocation passes, machine
   LICM, CSE and sinking, tail duplication, block placement, a lighter register allocator.
 
+- **Less inlining alone**, with the normal code generator. It looked free on SQLite, but not on Lua:
+
+  | Threshold | SQLite build | program | Lua build | program | lz4 build | program | zstd build | program |
+  |---|---|---|---|---|---|---|---|---|
+  | 225 (default) | 6.3 s | +6% | 1.6 s | +8% | 1.6 s | +3% | 5.2 s | +10% |
+  | 100 | -7% | +4% | -10% | +18% | -2% | +4% | -9% | +14% |
+  | 45 | -13% | +6% | -14% | +21% | 0% | +2% | -8% | +11% |
+
+  Build: change against 225. Program: time against clang `-O3`, best of 9, with 1 to 2 points of noise. For Lua the
+  instruction count agrees: +5% with 225, +18 to 19% with the others.
+
 ## Results
 
 SQLite 3.47.2 with `speedtest1`, `-O3 -march=haswell`, on a 2-thread Xeon, with Ubuntu's LLVM:
@@ -69,8 +80,6 @@ Correctness:
 
 ## What is worth keeping
 
-- `-inline-threshold=45` alone cut the SQLite build by about 14%, with no loss that stood out from the noise. It uses
-  the normal code generator. It was not measured on other programs.
 - `fuzz.py` compares any mode of the compiler with clang on random programs.
 
 ## Try it
