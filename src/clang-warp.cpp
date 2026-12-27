@@ -1,4 +1,8 @@
-// clang-ftl: a one-process, partition-parallel C/C++ compiler driver built on clang, LLVM and lld.
+// Part of clang-warp, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// clang-warp: a one-process, partition-parallel C/C++ compiler driver built on clang, LLVM and lld.
 //
 // Pipeline for each source file:
 //   1. clang front end -> unoptimized IR (one LLVMContext per file, files in parallel)
@@ -132,7 +136,7 @@ public:
       pthread_t t;
       if (pthread_create(&t, &a, entry, this) == 0) threads.push_back(t);
     }
-    if (threads.empty()) report_fatal_error("clang-ftl: cannot create threads");
+    if (threads.empty()) report_fatal_error("clang-warp: cannot create threads");
   }
   ~Pool() {
     {
@@ -411,7 +415,7 @@ struct Planner {
     for (unsigned i = 0; i < n; ++i) {
       if (!crossed[i] || gv[i]->isDeclaration()) continue;
       if (gv[i]->hasLocalLinkage()) {
-        gv[i]->setName((gv[i]->hasName() ? gv[i]->getName() : "anon") + ".ftl." + uniq + "." + Twine(i));
+        gv[i]->setName((gv[i]->hasName() ? gv[i]->getName() : "anon") + ".warp." + uniq + "." + Twine(i));
         gv[i]->setLinkage(GlobalValue::ExternalLinkage);
         gv[i]->setVisibility(GlobalValue::HiddenVisibility);
         gv[i]->setDSOLocal(true);
@@ -689,7 +693,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
 // ---------------------------------------------------------------- linking
 
 int memoryFile(ArrayRef<char> data) {
-  int fd = memfd_create("clang-ftl", 0);
+  int fd = memfd_create("clang-warp", 0);
   for (size_t at = 0; fd >= 0 && at < data.size();) {
     ssize_t w = write(fd, data.data() + at, data.size() - at);
     if (w <= 0) return close(fd), -1;
@@ -705,25 +709,25 @@ bool linkInProcess(ArrayRef<const char *> args) {
 }
 
 [[noreturn]] void runStockClang(const std::string &clang, ArrayRef<const char *> args, StringRef why) {
-  if (opts.time) errs() << "clang-ftl: using stock clang: " << why << "\n";
+  if (opts.time) errs() << "clang-warp: using stock clang: " << why << "\n";
   errs().flush();
   std::vector<char *> argv{const_cast<char *>(clang.c_str())};
   for (const char *a : args) argv.push_back(const_cast<char *>(a));
   argv.push_back(nullptr);
   execv(clang.c_str(), argv.data());
-  errs() << "clang-ftl: cannot run " << clang << "\n";
+  errs() << "clang-warp: cannot run " << clang << "\n";
   _exit(127);
 }
 
 const char *usage =
-    "clang-ftl [clang options] <files>\n"
+    "clang-warp [clang options] <files>\n"
     "  -j <n>                              threads (default: all cores)\n"
-    "  --ftl-pipeline=fast|balanced|full   optimizer passes (default: balanced; full = clang's own)\n"
-    "  --ftl-time                          phase times on standard error\n"
-    "  --ftl-partition=<n>                 IR instructions per partition (default: 14000)\n"
-    "  --ftl-import=<n>                    largest function imported for inlining (default: 60)\n"
-    "  --ftl-verify                        run the IR verifier on every partition\n"
-    "Every other option is clang's. Run it as clang-ftl++ to link the C++ library.\n";
+    "  --warp-pipeline=fast|balanced|full  optimizer passes (default: balanced; full = clang's own)\n"
+    "  --warp-time                         phase times on standard error\n"
+    "  --warp-partition=<n>                IR instructions per partition (default: 14000)\n"
+    "  --warp-import=<n>                   largest function imported for inlining (default: 60)\n"
+    "  --warp-verify                       run the IR verifier on every partition\n"
+    "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
 
 }  // namespace
 
@@ -738,30 +742,30 @@ int main(int argc, char **argv) {
   bool isCxx = StringRef(argv[0]).ends_with("++");
   auto number = [](StringRef s, auto &out) {
     if (s.getAsInteger(10, out) || out == 0) {
-      errs() << "clang-ftl: bad number '" << s << "'\n";
+      errs() << "clang-warp: bad number '" << s << "'\n";
       exit(2);
     }
   };
   for (int i = 1; i < argc; ++i) {
     StringRef a = argv[i];
-    if (a == "--ftl-help") return outs() << usage, 0;
+    if (a == "--warp-help") return outs() << usage, 0;
     if (a == "-j" && i + 1 < argc) number(argv[++i], opts.jobs);
     else if (a.starts_with("-j")) number(a.drop_front(2), opts.jobs);
-    else if (a == "--ftl-time") opts.time = true;
-    else if (a == "--ftl-verify") opts.verify = true;
-    else if (a.consume_front("--ftl-partition=")) number(a, opts.partWeight);
-    else if (a.consume_front("--ftl-import=")) number(a, opts.importLimit);
-    else if (a.consume_front("--ftl-pipeline=")) {
+    else if (a == "--warp-time") opts.time = true;
+    else if (a == "--warp-verify") opts.verify = true;
+    else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight);
+    else if (a.consume_front("--warp-import=")) number(a, opts.importLimit);
+    else if (a.consume_front("--warp-pipeline=")) {
       if (a == "fast") opts.pipeline = Pipeline::Fast;
       else if (a == "balanced") opts.pipeline = Pipeline::Balanced;
       else if (a == "full") opts.pipeline = Pipeline::Full;
-      else return errs() << "clang-ftl: unknown pipeline '" << a << "'\n", 2;
+      else return errs() << "clang-warp: unknown pipeline '" << a << "'\n", 2;
     } else user.push_back(argv[i]);
   }
   if (!opts.jobs) opts.jobs = std::max(1u, std::thread::hardware_concurrency());
 
-  const char *dir = std::getenv("CLANG_FTL_LLVM");
-  std::string clang = std::string(dir ? dir : CLANG_FTL_LLVM_DIR) + "/bin/" + (isCxx ? "clang++" : "clang");
+  const char *dir = std::getenv("CLANG_WARP_LLVM");
+  std::string clang = std::string(dir ? dir : CLANG_WARP_LLVM_DIR) + "/bin/" + (isCxx ? "clang++" : "clang");
 
   // The stock driver plans the work: cc1 jobs and the link line.
   std::vector<const char *> args{clang.c_str()};
@@ -810,7 +814,7 @@ int main(int argc, char **argv) {
   for (size_t i = 0; i < units.size(); ++i) units[i].id = link ? std::to_string(i) : units[i].output;
 
   // -mllvm options are process-wide in LLVM: accept them only when every file has the same ones.
-  std::vector<std::string> llvmArgs{"clang-ftl"};
+  std::vector<std::string> llvmArgs{"clang-warp"};
   for (size_t i = 0; i < units[0].args.size(); ++i)
     if (StringRef(units[0].args[i]) == "-mllvm" && i + 1 < units[0].args.size()) llvmArgs.push_back(units[0].args[i + 1]);
   if (llvmArgs.size() > 1) {
@@ -831,7 +835,7 @@ int main(int argc, char **argv) {
     errs() << u.diagnostics;
     failed |= !u.ok;
     for (const std::string &e : u.errors)
-      if (!e.empty()) errs() << "clang-ftl: error: " << e << "\n", failed = true;
+      if (!e.empty()) errs() << "clang-warp: error: " << e << "\n", failed = true;
   }
   auto cleanup = [&] { comp->CleanupFileList(comp->getTempFiles()); };
   if (failed) return cleanup(), 1;
@@ -844,13 +848,13 @@ int main(int argc, char **argv) {
     if (!link && u.objects.size() == 1) {
       std::error_code ec;
       raw_fd_ostream f(u.output, ec);
-      if (ec) return errs() << "clang-ftl: " << u.output << ": " << ec.message() << "\n", cleanup(), 1;
+      if (ec) return errs() << "clang-warp: " << u.output << ": " << ec.message() << "\n", cleanup(), 1;
       f.write(u.objects[0].data(), u.objects[0].size());
       continue;
     }
     for (auto &o : u.objects) {
       int fd = memoryFile(o);
-      if (fd < 0) return errs() << "clang-ftl: out of memory for objects\n", cleanup(), 1;
+      if (fd < 0) return errs() << "clang-warp: out of memory for objects\n", cleanup(), 1;
       paths[i].push_back(fdPath(fd));
       o = SmallVector<char, 0>();
     }
@@ -877,7 +881,7 @@ int main(int argc, char **argv) {
   }
   cleanup();
   if (opts.time) {
-    errs() << format("clang-ftl: %u files, %llu IR instructions, %u partitions, %u locals shared, "
+    errs() << format("clang-warp: %u files, %llu IR instructions, %u partitions, %u locals shared, "
                      "%llu instructions imported (%.0f%%), %u threads\n",
                      unsigned(units.size()), (unsigned long long)stats.insts, stats.parts, stats.promoted,
                      (unsigned long long)stats.imported, 100.0 * stats.imported / std::max<uint64_t>(stats.insts, 1),

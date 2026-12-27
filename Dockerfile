@@ -1,7 +1,11 @@
-# Reproducible build of clang-ftl and its benchmark.
-#   docker build -t clang-ftl .
-#   docker run --rm clang-ftl                       benchmark and checks
-#   docker run --rm -v "$PWD:/work" clang-ftl clang-ftl -O3 main.c -o app
+# Part of clang-warp, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Reproducible build of clang-warp and its benchmark.
+#   docker build -t clang-warp .
+#   docker run --rm clang-warp                       benchmark and checks
+#   docker run --rm -v "$PWD:/work" clang-warp clang-warp -O3 main.c -o app
 #
 # For a bit-for-bit base, pin the image: --build-arg BASE=ubuntu:24.04@sha256:<digest>
 ARG BASE=ubuntu:24.04
@@ -39,17 +43,17 @@ COPY bench/build-ftlc.sh /usr/local/bin/
 RUN build-ftlc.sh /opt/ftlc
 
 FROM base AS build
-WORKDIR /clang-ftl
+WORKDIR /clang-warp
 COPY CMakeLists.txt ./
 COPY src ./src
-RUN cmake -G Ninja -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_INSTALL_PREFIX=/opt/clang-ftl \
+RUN cmake -G Ninja -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_INSTALL_PREFIX=/opt/clang-warp \
       -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm && ninja -C build install
 
 FROM base
-# Sanitizer runtimes, for the builds that clang-ftl hands to the stock clang.
+# Sanitizer runtimes, for the builds that clang-warp hands to the stock clang.
 RUN apt-get update && apt-get install -y --no-install-recommends 'libclang-rt-18-dev=1:18.1.3-1*' \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /opt/clang-ftl/bin/ /usr/local/bin/
+COPY --from=build /opt/clang-warp/bin/ /usr/local/bin/
 COPY --from=ftlc /opt/ftlc /usr/local/bin/ftlc
 COPY --from=sources /src/amalgamation/sqlite3.c /src/amalgamation/sqlite3.h /src/amalgamation/speedtest1.c /src/sqlite/
 COPY --from=sources /src/lua /src/lua

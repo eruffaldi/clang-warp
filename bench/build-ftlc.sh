@@ -1,4 +1,7 @@
 #!/bin/sh
+# Part of clang-warp, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Builds FTLC from its own source (docs/build.md, without an installed ftlc) and checks its checksum.
 set -e
 out=$1

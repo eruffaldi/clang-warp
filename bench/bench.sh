@@ -1,4 +1,7 @@
 #!/bin/bash
+# Part of clang-warp, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Build time, program speed and correctness on SQLite and Lua.
 #   RUNS=3 SIZE=40 MARCH=haswell JOBS=$(nproc) bench
 set -u
@@ -26,7 +29,7 @@ compiler() {
   case $1 in
     gcc-14) echo "gcc-14" ;;
     clang) echo "clang-18 -fuse-ld=lld" ;;
-    ftl-*) echo "clang-ftl -j $JOBS --ftl-pipeline=${1#ftl-}" ;;
+    warp-*) echo "clang-warp -j $JOBS --warp-pipeline=${1#warp-}" ;;
     ftlc) echo "ftlc -j $JOBS" ;;
   esac
 }
@@ -37,7 +40,7 @@ speed() {  # speedtest1's own total
 echo "CPU: $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1), $JOBS threads"
 echo "$(gcc-14 --version | head -1) | $(clang-18 --version | head -1) | $(ftlc --version)"
 echo
-names="gcc-14 clang ftl-full ftl-balanced ftl-fast ftlc"
+names="gcc-14 clang warp-full warp-balanced warp-fast ftlc"
 declare -A build run
 for n in $names; do
   build[$n]=$(best $(compiler "$n") $common $sqlite -o "sqlite-$n" -lm) || status=1
@@ -73,8 +76,8 @@ for n in $names; do
 done
 
 echo
-clang-ftl -j 1 $common $sqlite -o one -lm && clang-ftl -j 7 $common $sqlite -o seven -lm
-if cmp -s one seven; then echo "clang-ftl output does not depend on -j: ok"; else echo "OUTPUT DEPENDS ON -j"; status=1; fi
+clang-warp -j 1 $common $sqlite -o one -lm && clang-warp -j 7 $common $sqlite -o seven -lm
+if cmp -s one seven; then echo "clang-warp output does not depend on -j: ok"; else echo "OUTPUT DEPENDS ON -j"; status=1; fi
 echo
-clang-ftl -j "$JOBS" --ftl-time $common $sqlite -o timed -lm
+clang-warp -j "$JOBS" --warp-time $common $sqlite -o timed -lm
 exit $status
