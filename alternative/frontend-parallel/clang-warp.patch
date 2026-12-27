@@ -1,0 +1,371 @@
+diff --git a/src/clang-warp.cpp b/src/clang-warp.cpp
+index a000bb8..63949ea 100644
+--- a/src/clang-warp.cpp
++++ b/src/clang-warp.cpp
+@@ -23,6 +23,7 @@
+ #include <map>
+ #include <mutex>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -31,15 +32,22 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#include "clang/AST/Attr.h"
++#include "clang/AST/GlobalDecl.h"
++#include "clang/AST/RecursiveASTVisitor.h"
+ #include "clang/Basic/DiagnosticOptions.h"
++#include "clang/Basic/DiagnosticSema.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/CodeGen/CodeGenAction.h"
++#include "clang/CodeGen/ModuleBuilder.h"
+ #include "clang/Driver/Compilation.h"
+ #include "clang/Driver/Driver.h"
+ #include "clang/Driver/Tool.h"
+ #include "clang/Frontend/CompilerInstance.h"
+ #include "clang/Frontend/CompilerInvocation.h"
+ #include "clang/Frontend/TextDiagnosticPrinter.h"
++#include "clang/Lex/PPCallbacks.h"
++#include "clang/Lex/Preprocessor.h"
+ #include "lld/Common/Driver.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/DenseSet.h"
+@@ -49,6 +57,7 @@
+ #include "llvm/Bitcode/BitcodeReader.h"
+ #include "llvm/Bitcode/BitcodeWriter.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/IR/InlineAsm.h"
+ #include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/LegacyPassManager.h"
+@@ -62,6 +71,7 @@
+ #include "llvm/Support/Program.h"
+ #include "llvm/Support/SHA1.h"
+ #include "llvm/Support/TargetSelect.h"
++#include "llvm/Support/xxhash.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/TargetParser/Host.h"
+ 
+@@ -79,6 +89,7 @@ struct Config {
+   unsigned jobs = 0;
+   Pipeline pipeline = Pipeline::Balanced;
+   bool time = false, verify = false;
++  bool parallelFront = false, checkIr = false;
+   uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
+   unsigned importLimit = 60;    // largest callee imported from another partition, same unit
+   unsigned followLimit = 60;    // largest local callee that joins its only caller when that is huge
+@@ -89,10 +100,12 @@ double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::
+ 
+ struct Stats {
+   std::mutex m;
+-  double front = 0, plan = 0, write = 0, read = 0, opt = 0, codegen = 0, longest = 0;
++  double front = 0, scan = 0, plan = 0, write = 0, read = 0, opt = 0, codegen = 0, longest = 0;
+   std::string longestName;  // largest function of the slowest partition
+   uint64_t insts = 0, imported = 0;
+-  unsigned parts = 0, promoted = 0;
++  unsigned parts = 0, promoted = 0, checked = 0, checkedImports = 0;
++  std::set<std::string> incompatible;  // options that rule out the parallel front end: always reported
++  std::vector<std::string> notes;  // why files went back to the serial front end
+   void add(double &slot, double v) {
+     std::lock_guard<std::mutex> l(m);
+     slot += v;
+@@ -633,8 +646,25 @@ bool compileModule(Module &m, const BackendOptions &b, SmallVectorImpl<char> &ob
+   return true;
+ }
+ 
++#include "parallel-front.h"
++
+ // ---------------------------------------------------------------- one source file
+ 
++struct FrontState {
++  FrontPlan plan;
++  std::vector<std::vector<Diagnostic>> diagnostics;  // [partition], then the scan's
++  std::vector<Definitions> defined;                  // [partition], for --warp-check-ir
++  std::atomic<unsigned> left{0};
++  std::atomic<bool> stop{false};
++  std::mutex m;
++  std::string problem;
++  void fail(const std::string &why) {
++    std::lock_guard<std::mutex> l(m);
++    if (problem.empty()) problem = why;
++    stop = true;
++  }
++};
++
+ struct Unit {
+   std::vector<const char *> args;  // cc1 arguments
+   std::string output;              // the object file the driver planned
+@@ -646,6 +676,7 @@ struct Unit {
+   Plan plan;
+   std::vector<SmallVector<char, 0>> objects;
+   std::vector<std::string> errors;
++  std::unique_ptr<FrontState> front;
+ };
+ 
+ void runPartition(Unit &u, unsigned k) {
+@@ -671,7 +702,14 @@ void runPartition(Unit &u, unsigned k) {
+   if (took > stats.longest) stats.longest = took, stats.longestName = u.plan.largest[k];
+ }
+ 
+-void runUnit(Unit &u, const std::string &self, Pool &pool) {
++std::string unitSuffix(const Unit &u, StringRef source) {
++  SHA1 h;
++  h.update(source);
++  h.update(u.id);  // stable: never the random name of a temporary file
++  return toHex(ArrayRef<uint8_t>(h.final()).take_front(6), true);
++}
++
++void runSerial(Unit &u, const std::string &self, Pool &pool) {
+   auto t0 = Clock::now();
+   raw_string_ostream os(u.diagnostics);
+   auto ctx = std::make_unique<LLVMContext>();
+@@ -693,11 +731,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
+   double front = since(t0);
+ 
+   auto t1 = Clock::now();
+-  SHA1 h;
+-  h.update(m->getSourceFileName());
+-  h.update(u.id);  // stable: never the random name of a temporary file
+-  std::string uniq = toHex(ArrayRef<uint8_t>(h.final()).take_front(6), true);
+-  u.plan = Planner(*m).run(uniq);
++  u.plan = Planner(*m).run(unitSuffix(u, m->getSourceFileName()));
+   double plan = since(t1);
+   unsigned n = u.plan.nparts;
+   u.objects.resize(n);
+@@ -723,6 +757,194 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
+   for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
+ }
+ 
++// Prepares a compiler for this file whose diagnostics go to d.
++bool prepare(clang::CompilerInstance &ci, const Unit &u, const std::string &self, FrontDiagnostics &d) {
++  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
++  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
++  clang::DiagnosticsEngine early(ids, dopts, new clang::IgnoringDiagConsumer);
++  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, early, self.c_str())) return false;
++  d.format(&ci.getDiagnosticOpts());
++  ci.createDiagnostics(&d, /*ShouldOwnClient=*/false);
++  ci.setVerboseOutputStream(std::make_unique<raw_null_ostream>());
++  ci.getCodeGenOpts().DisableLLVMPasses = true;
++  ci.getFrontendOpts().DisableFree = false;
++  ci.getFrontendOpts().SkipFunctionBodies = true;
++  return true;
++}
++
++void finishParallel(Unit &u, const std::string &self, Pool &pool) {
++  FrontState &f = *u.front;
++  bool error = false;
++  for (auto &v : f.diagnostics)
++    for (auto &d : v) error |= d.error;
++  if (error) f.fail("errors in the source");  // let the serial front end report them exactly as clang does
++  if (f.problem.empty() && opts.checkIr) {
++    LLVMContext ctx;
++    ctx.setDiscardValueNames(true);
++    clang::CompilerInstance ci;
++    FrontDiagnostics quiet;
++    clang::EmitLLVMOnlyAction whole(&ctx);
++    std::unique_ptr<Module> m;
++    if (prepare(ci, u, self, quiet)) {
++      ci.getFrontendOpts().SkipFunctionBodies = false;
++      if (ci.ExecuteAction(whole)) m = whole.takeModule();
++    }
++    if (!m) {
++      f.fail("the check could not parse the file");
++    } else {
++      Definitions want = definitions(*m, NameMap());
++      std::map<std::string, unsigned> times;
++      std::string bad;
++      unsigned wrong = 0, imports = 0;
++      auto report = [&](const std::string &what) {
++        if (++wrong <= 5) bad += (bad.empty() ? "" : "; ") + what;
++      };
++      for (auto &part : f.defined)
++        for (auto &[name, d] : part) {
++          StringRef source = name;
++          bool import = source.consume_back(" (import)");
++          if (!import) ++times[name];
++          auto it = want.find(source.str());
++          if (it == want.end()) it = want.find(name);  // an inline function that clang itself never emits
++          if (import) {
++            if (it != want.end() && it->second.hash != d.hash) report(name + " differs");
++            ++imports;
++            continue;
++          }
++          if (it == want.end()) {
++            if (d.strong) report(name + " is extra");  // an unused static one is harmless
++          } else if (it->second.hash != d.hash || it->second.strong != d.strong) {
++            report(name + " differs");
++          }
++        }
++      auto vanishes = [&](StringRef name) {  // always_inline, and called only from partitions that inline it
++        auto it = f.plan.functionId.find(name);
++        return it != f.plan.functionId.end() && f.plan.functions[it->second].forceInline
++            && !f.plan.functionNeeded[it->second];
++      };
++      for (auto &[name, d] : want)
++        if (!StringRef(name).ends_with(" (import)") && times[name] != 1 && !(times[name] == 0 && vanishes(name))) report(name + (times[name] ? " is defined twice" : " is missing"));
++      if (wrong) f.fail("IR check: " + std::to_string(wrong) + " of " + std::to_string(want.size()) + ": " + bad);
++      else {
++        std::lock_guard<std::mutex> l(stats.m);
++        stats.checked += unsigned(times.size());
++        stats.checkedImports += imports;
++      }
++    }
++  }
++  if (!f.problem.empty()) {
++    {
++      std::lock_guard<std::mutex> l(stats.m);
++      stats.notes.push_back(f.problem);
++    }
++    u.front.reset();
++    u.objects.clear();
++    u.errors.clear();
++    pool.addFrontEnd([&u, &self, &pool] { runSerial(u, self, pool); });
++    return;
++  }
++  std::vector<Diagnostic> all;
++  for (auto &v : f.diagnostics) all.insert(all.end(), v.begin(), v.end());
++  std::stable_sort(all.begin(), all.end(), [](const Diagnostic &a, const Diagnostic &b) {
++    return std::make_pair(a.function, !a.inBody) < std::make_pair(b.function, !b.inBody);
++  });
++  for (auto &d : all) u.diagnostics += d.text;
++  u.ok = true;
++  std::lock_guard<std::mutex> l(stats.m);
++  stats.parts += f.plan.nparts;
++}
++
++void runFrontPartition(Unit &u, unsigned k, const std::string &self, Pool &pool) {
++  FrontState &f = *u.front;
++  auto t0 = Clock::now();
++  if (!f.stop) {
++    LLVMContext ctx;
++    ctx.setDiscardValueNames(true);
++    std::unique_ptr<Module> m;
++    std::string problem;
++    bool nounwind = false;
++    FrontDiagnostics diags;
++    {
++      clang::CompilerInstance ci;
++      WorkerAction action(f.plan, k, diags, ctx, problem);
++      if (prepare(ci, u, self, diags)) {
++        nounwind = !ci.getLangOpts().Exceptions;
++        ci.ExecuteAction(action);
++        m = std::move(action.module);
++      }
++    }
++    f.diagnostics[k] = std::move(diags.found);
++    if (!m && problem.empty()) problem = "errors in the source";
++    NameMap original;
++    if (problem.empty()) problem = correctLinkage(*m, f.plan, k, nounwind, original);
++    if (!problem.empty()) f.fail(problem);
++    stats.add(stats.front, since(t0));
++    if (!f.stop) {
++      if (opts.checkIr) f.defined[k] = definitions(*m, original);
++      original.clear();
++      if (!compileModule(*m, u.backend, u.objects[k], u.errors[k]) && u.errors[k].empty())
++        u.errors[k] = "code generation failed";
++    }
++    double took = since(t0);
++    std::lock_guard<std::mutex> l(stats.m);
++    if (took > stats.longest) stats.longest = took, stats.longestName = f.plan.largest[k];
++  }
++  if (--f.left == 0) finishParallel(u, self, pool);
++}
++
++// Returns false when the file needs the serial front end.
++bool startParallel(Unit &u, const std::string &self, Pool &pool) {
++  auto t0 = Clock::now();
++  auto state = std::make_unique<FrontState>();
++  FrontDiagnostics diags;
++  diags.wantFile = true;
++  auto refuse = [&](const std::string &why) {
++    std::lock_guard<std::mutex> l(stats.m);
++    stats.notes.push_back(why);
++    return false;
++  };
++  auto incompatible = [&](const char *option) {
++    std::lock_guard<std::mutex> l(stats.m);
++    stats.incompatible.insert(option);
++    return false;
++  };
++  clang::CompilerInstance ci;
++  if (!prepare(ci, u, self, diags)) return refuse("the command line");
++  const clang::LangOptions &lo = ci.getLangOpts();
++  const clang::CodeGenOptions &cg = ci.getCodeGenOpts();
++  if (lo.CPlusPlus || lo.ObjC || lo.OpenMP || lo.CUDA || lo.OpenCL || lo.Blocks) return refuse("not plain C");
++  if (cg.getDebugInfo() != llvm::codegenoptions::NoDebugInfo) return incompatible("-g");
++  if (cg.OptimizationLevel == 0) return incompatible("-O0");
++  FrontScan scan(state->plan, diags);
++  ScanAction action(scan);
++  bool ok = ci.ExecuteAction(action);
++  if (!ok) return refuse("errors in the source");
++  if (!scan.unsupported.empty()) return refuse(scan.unsupported);
++  u.backend = backendOptions(ci);
++  FrontPlan &p = state->plan;
++  p.suffix = ".warp." + unitSuffix(u, ci.getFrontendOpts().Inputs[0].getFile());
++  planFront(p);
++  stats.add(stats.scan, since(t0));
++  if (p.nparts < 2) return false;  // small: nothing to gain
++  state->diagnostics.resize(p.nparts + 1);
++  state->diagnostics[p.nparts] = std::move(diags.found);
++  state->defined.resize(p.nparts);
++  state->left = p.nparts;
++  u.objects.resize(p.nparts);
++  u.errors.resize(p.nparts);
++  u.front = std::move(state);
++  unsigned n = p.nparts;
++  std::vector<uint64_t> weight = p.weight;
++  for (unsigned k = 0; k < n; ++k)
++    pool.addPartition(weight[k], [&u, k, &self, &pool] { runFrontPartition(u, k, self, pool); });
++  return true;
++}
++
++void runUnit(Unit &u, const std::string &self, Pool &pool) {
++  if (opts.parallelFront && startParallel(u, self, pool)) return;
++  runSerial(u, self, pool);
++}
++
+ // ---------------------------------------------------------------- linking
+ 
+ int memoryFile(ArrayRef<char> data) {
+@@ -759,6 +981,8 @@ const char *usage =
+     "  --warp-time                         phase times on standard error\n"
+     "  --warp-partition=<n>                IR instructions per partition (default: 14000)\n"
+     "  --warp-import=<n>                   largest function imported for inlining (default: 60)\n"
++    "  --warp-parallel-frontend            parse one C file on all threads (experimental)\n"
++    "  --warp-check-ir                     the same, and compare all IR with the serial front end's\n"
+     "  --warp-verify                       run the IR verifier on every partition\n"
+     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
+ 
+@@ -802,6 +1026,8 @@ int main(int argc, char **argv) {
+     else if (a.starts_with("-j")) number(a.drop_front(2), opts.jobs);
+     else if (a == "--warp-time") opts.time = true;
+     else if (a == "--warp-verify") opts.verify = true;
++    else if (a == "--warp-parallel-frontend") opts.parallelFront = true;
++    else if (a == "--warp-check-ir") opts.parallelFront = opts.checkIr = true;
+     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight);
+     else if (a.consume_front("--warp-import=")) number(a, opts.importLimit);
+     else if (a.consume_front("--warp-pipeline=")) {
+@@ -929,12 +1155,20 @@ int main(int argc, char **argv) {
+     ok = linkInProcess(v);
+   }
+   cleanup();
++  for (auto &o : stats.incompatible)
++    errs() << "clang-warp: warning: --warp-parallel-frontend is not compatible with " << o
++           << ": using the serial front end\n";
++  if (opts.time || opts.checkIr)
++    for (auto &n : stats.notes) errs() << "clang-warp: serial front end: " << n << "\n";
++  if (opts.checkIr) errs() << "clang-warp: IR check: " << stats.checked << " definitions and " << stats.checkedImports
++                             << " inlining copies equal\n";
+   if (opts.time) {
+     errs() << format("clang-warp: %u files, %llu IR instructions, %u partitions, %u locals shared, "
+                      "%llu instructions imported (%.0f%%), %u threads\n",
+                      unsigned(units.size()), (unsigned long long)stats.insts, stats.parts, stats.promoted,
+                      (unsigned long long)stats.imported, 100.0 * stats.imported / std::max<uint64_t>(stats.insts, 1),
+                      opts.jobs)
++           << format("  scan      %7.3f s\n", stats.scan)
+            << format("  front end %7.3f s   (thread time, all files)\n", stats.front)
+            << format("  plan      %7.3f s\n  serialize %7.3f s\n", stats.plan, stats.write)
+            << format("  read      %7.3f s\n  optimize  %7.3f s\n  codegen   %7.3f s\n", stats.read, stats.opt,
