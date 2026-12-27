@@ -62,6 +62,20 @@ SQLite on 2 threads takes about 10% less than in the usual way. `speedtest1` run
 `-O3`, against 6.6% in the usual way. With 22 threads a simulation from the measured chunks gives about 25% less.
 A different scheme that parses in parallel is described in [alternative/](alternative/frontend-parallel.md).
 
+## An optimized LLVM
+
+`pgo/build.sh <work dir>` builds the parts of LLVM 18.1.3 that clang-warp needs twice: once to collect a profile while it
+compiles Lua, zlib, lz4, zstd and fmt, then optimized with it. `Dockerfile.pgo` does the same in a container. It takes
+about two hours on 2 threads and 10 GB of disk.
+
+| SQLite, 2 threads | Ubuntu's LLVM | With the profile |
+|---|---|---|
+| usual way | 6.26 s | 4.99 s |
+| `--warp-stream` | 5.77 s | 4.64 s |
+| `--warp-pipeline=full` | 9.42 s | 7.38 s |
+
+SQLite is not in the profile. The object code for it is the same, byte for byte, apart from the version text.
+
 ## Limits
 
 - `balanced` and `fast` do not vectorize loops: use `full` for numeric code.

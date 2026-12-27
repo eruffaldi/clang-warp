@@ -72,6 +72,9 @@
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 LLD_HAS_DRIVER(elf)
+#ifdef CLANG_WARP_PROFILE
+extern "C" int __llvm_profile_write_file(void);
+#endif
 
 using namespace llvm;
 
@@ -1113,5 +1116,8 @@ int main(int argc, char **argv) {
   }
   errs().flush();
   outs().flush();
+#ifdef CLANG_WARP_PROFILE  // instrumented build: _exit skips the profile's own exit handler
+  __llvm_profile_write_file();
+#endif
   _exit(ok ? 0 : 1);
 }
