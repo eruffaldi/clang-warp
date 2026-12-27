@@ -20,11 +20,21 @@ Core Ultra 9 185H, WSL. Everything below was measured on 2 threads; the figures 
 
   Measured (R1): 1.92 s, not faster than the default. Results and tests are right. The front end takes 1.58 s while the
   other threads work, against 0.68 s in the default mode, where it runs first.
-- [ ] **Why the front end slows down**: too many threads for the cores, or the memory allocator?
+- [x] **Why the front end slows down**: too many threads for the cores, or the memory allocator?
 
   ```sh
   docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/threads.sh
   ```
+
+  Measured (R2): not the allocator, as mimalloc changes nothing. Everything slows down gradually as more threads work:
+  from 1 to 22 threads the front end with `--warp-stream` goes from 0.77 to 1.32 s, the longest partition in the default
+  mode from 0.43 to 1.20 s. Beyond 8 to 12 threads the total hardly improves: 1.55 s with `--warp-stream`, 2.0 s without.
+- [ ] **Is the processor the limit, or do the threads of one process hinder each other?**
+
+  ```sh
+  docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/scaling.sh
+  ```
+
 
 - [ ] **LLVM optimized with a profile (PGO).** Expected: about 0.8 s with `--warp-stream`. On 2 threads it saves about
   20%. It builds LLVM twice and needs 10 GB of disk; `Dockerfile.pgo` has not been run from start to end yet.
