@@ -11,12 +11,20 @@ Core Ultra 9 185H, WSL. Everything below was measured on 2 threads; the figures 
   ```
 
   Executed See Result R1
-- [ ] **The shorter slowest partition and huge pages** (`10908cc`). Before: 1.95 s in total, `longest partition` 1.2 s,
+- [x] **The shorter slowest partition and huge pages** (`10908cc`). Before: 1.95 s in total, `longest partition` 1.2 s,
   `read` 2.0 s. Expected: 1.3 to 1.5 s in total. If `read` stays high, the threads still contend for memory.
 
+  Measured (R1): 1.76 s in total, `longest partition` 0.96 s, `read` 0.92 s. Better than before, short of the estimate.
 
-- [ ] **`--warp-stream`** (row `warp-stream`). Expected: 1.0 to 1.1 s. Every result must say `same`, and every test pass.
+- [x] **`--warp-stream`** (row `warp-stream`). Expected: 1.0 to 1.1 s. Every result must say `same`, and every test pass.
 
+  Measured (R1): 1.92 s, not faster than the default. Results and tests are right. The front end takes 1.58 s while the
+  other threads work, against 0.68 s in the default mode, where it runs first.
+- [ ] **Why the front end slows down**: too many threads for the cores, or the memory allocator?
+
+  ```sh
+  docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/threads.sh
+  ```
 
 - [ ] **LLVM optimized with a profile (PGO).** Expected: about 0.8 s with `--warp-stream`. On 2 threads it saves about
   20%. It builds LLVM twice and needs 10 GB of disk; `Dockerfile.pgo` has not been run from start to end yet.
