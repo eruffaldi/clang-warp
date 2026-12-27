@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,9 +32,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "clang/AST/Attr.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/CodeGenAction.h"
+#include "clang/CodeGen/ModuleBuilder.h"
 #include "clang/Driver/Compilation.h"
 #include "clang/Driver/Driver.h"
 #include "clang/Driver/Tool.h"
@@ -49,6 +52,7 @@
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -62,8 +66,10 @@
 #include "llvm/Support/Program.h"
 #include "llvm/Support/SHA1.h"
 #include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 LLD_HAS_DRIVER(elf)
 
@@ -79,6 +85,8 @@ struct Config {
   unsigned jobs = 0;
   Pipeline pipeline = Pipeline::Balanced;
   bool time = false, verify = false;
+  bool stream = false, checkIr = false;
+  uint64_t chunkWeight = 4000;  // the same for --warp-stream: smaller, so that the last chunk ends soon
   uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
   unsigned importLimit = 60;    // largest callee imported from another partition, same unit
   unsigned followLimit = 60;    // largest local callee that joins its only caller when that is huge
@@ -93,6 +101,8 @@ struct Stats {
   std::string longestName;  // largest function of the slowest partition
   uint64_t insts = 0, imported = 0;
   unsigned parts = 0, promoted = 0;
+  std::set<std::string> notes;  // why files were not streamed
+  std::vector<std::string> trace;
   void add(double &slot, double v) {
     std::lock_guard<std::mutex> l(m);
     slot += v;
@@ -633,7 +643,21 @@ bool compileModule(Module &m, const BackendOptions &b, SmallVectorImpl<char> &ob
   return true;
 }
 
+#include "ir-check.h"
+#include "stream.h"
+
 // ---------------------------------------------------------------- one source file
+
+// The pieces of a streamed file. The front end adds them while other threads fill earlier ones.
+struct StreamState {
+  struct Piece {
+    SmallVector<char, 0> object;
+    std::string error;
+    Definitions defined;
+  };
+  std::deque<Piece> pieces;
+  std::atomic<bool> cancel{false};
+};
 
 struct Unit {
   std::vector<const char *> args;  // cc1 arguments
@@ -646,6 +670,7 @@ struct Unit {
   Plan plan;
   std::vector<SmallVector<char, 0>> objects;
   std::vector<std::string> errors;
+  std::unique_ptr<StreamState> stream;
 };
 
 void runPartition(Unit &u, unsigned k) {
@@ -671,7 +696,134 @@ void runPartition(Unit &u, unsigned k) {
   if (took > stats.longest) stats.longest = took, stats.longestName = u.plan.largest[k];
 }
 
+void compileChunk(Unit &u, StreamState &st, StreamState::Piece &piece, Chunk &c, Clock::time_point begin) {
+  if (st.cancel) return;
+  auto t = Clock::now();
+  if (opts.checkIr) piece.defined = definitions(*c.module, c.original);
+  c.original.clear();
+  if (!compileModule(*c.module, u.backend, piece.object, piece.error) && piece.error.empty())
+    piece.error = "code generation failed";
+  double took = since(t);
+  std::lock_guard<std::mutex> l(stats.m);
+  if (took > stats.longest) stats.longest = took, stats.longestName = c.largest;
+  if (std::getenv("WARP_TRACE")) {
+    std::string line;
+    raw_string_ostream(line) << format("TRACE %.4f %.4f %llu ", std::chrono::duration<double>(c.ready - begin).count(), took,
+                                       (unsigned long long)c.weight) << c.largest;
+    stats.trace.push_back(line);
+  }
+}
+
+// Returns false when the file must be compiled in the usual way.
+bool runStream(Unit &u, const std::string &self, Pool &pool) {
+  auto t0 = Clock::now();
+  auto refuse = [&](const std::string &why) {
+    std::lock_guard<std::mutex> l(stats.m);
+    stats.notes.insert(why);
+    return false;
+  };
+  std::string text;
+  raw_string_ostream os(text);
+  clang::CompilerInstance ci;
+  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
+  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
+  clang::DiagnosticsEngine diags(ids, dopts, new clang::IgnoringDiagConsumer);
+  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return false;
+  ci.createDiagnostics(new clang::TextDiagnosticPrinter(os, &ci.getDiagnosticOpts()));
+  const clang::LangOptions &lo = ci.getLangOpts();
+  if (lo.CPlusPlus || lo.ObjC || lo.OpenMP || lo.CUDA || lo.OpenCL || lo.Blocks) return refuse("not plain C");
+  if (ci.getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo) return refuse("-g");
+  if (ci.getCodeGenOpts().OptimizationLevel == 0) return refuse("-O0");
+  if (!ci.createTarget()) return false;
+  ci.getCodeGenOpts().DisableLLVMPasses = true;
+  ci.getFrontendOpts().DisableFree = false;
+  u.backend = backendOptions(ci);
+  auto state = std::make_unique<StreamState>();
+  StreamState &st = *state;
+  u.stream = std::move(state);
+
+  SHA1 h;
+  h.update(ci.getFrontendOpts().Inputs[0].getFile());
+  h.update(u.id);
+  StreamAction action;
+  action.suffix = ".warp." + toHex(ArrayRef<uint8_t>(h.final()).take_front(6), true);
+  action.emit = [&](std::unique_ptr<Chunk> c) {
+    st.pieces.emplace_back();
+    StreamState::Piece &piece = st.pieces.back();
+    uint64_t weight = c->weight;
+    std::shared_ptr<Chunk> shared = std::move(c);
+    pool.addPartition(weight, [&u, &st, &piece, shared, t0]() mutable {
+      compileChunk(u, st, piece, *shared, t0);
+      shared.reset();
+    });
+  };
+  bool ok = ci.ExecuteAction(action);
+  stats.add(stats.front, since(t0));
+  if (!ok) {
+    st.cancel = true;
+    u.diagnostics = os.str();
+    return true;  // u.ok stays false: a source error
+  }
+  if (!action.problem.empty()) {
+    st.cancel = true;
+    return refuse(action.problem);
+  }
+  u.diagnostics = os.str();
+  u.ok = true;
+  std::lock_guard<std::mutex> l(stats.m);
+  stats.parts += unsigned(st.pieces.size());
+  return true;
+}
+
+// Compares every definition with those of the same file compiled whole.
+std::string checkStream(Unit &u, const std::string &self) {
+  LLVMContext ctx;
+  ctx.setDiscardValueNames(true);
+  clang::CompilerInstance ci;
+  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
+  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
+  clang::DiagnosticsEngine diags(ids, dopts, new clang::IgnoringDiagConsumer);
+  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return "arguments";
+  ci.createDiagnostics(new clang::IgnoringDiagConsumer);
+  ci.getCodeGenOpts().DisableLLVMPasses = true;
+  clang::EmitLLVMOnlyAction whole(&ctx);
+  ci.ExecuteAction(whole);
+  std::unique_ptr<Module> m = whole.takeModule();
+  if (!m) return "cannot compile the whole file";
+  Definitions want = definitions(*m, NameMap());
+  std::map<std::string, unsigned> times;
+  std::string bad;
+  unsigned wrong = 0, copies = 0;
+  auto report = [&](const std::string &what) {
+    if (++wrong <= 6) bad += "\n  " + what;
+  };
+  for (auto &piece : u.stream->pieces)
+    for (auto &[name, d] : piece.defined) {
+      StringRef source = name;
+      bool copy = source.consume_back(" (import)");
+      auto it = want.find(source.str());
+      if (it == want.end()) it = want.find(name);
+      if (it != want.end() && it->second.hash != d.hash) report(name + " differs");
+      if (copy) {
+        ++copies;
+        continue;
+      }
+      ++times[name];
+      if (it == want.end() ? d.strong : it->second.strong != d.strong) report(name + " has other linkage");
+    }
+  for (auto &[name, d] : want) {
+    if (StringRef(name).ends_with(" (import)") || times[name] == 1) continue;
+    const Function *f = m->getFunction(name);
+    if (f && f->hasLocalLinkage() && f->hasFnAttribute(Attribute::AlwaysInline)) continue;  // one copy in each user
+    report(name + (times[name] ? " is defined twice" : " is missing"));
+  }
+  errs() << "clang-warp: IR check: " << want.size() << " definitions, " << copies << " inlining copies, " << wrong
+         << " wrong\n";
+  return wrong ? "IR check failed:" + bad : "";
+}
+
 void runUnit(Unit &u, const std::string &self, Pool &pool) {
+  if (opts.stream && runStream(u, self, pool)) return;
   auto t0 = Clock::now();
   raw_string_ostream os(u.diagnostics);
   auto ctx = std::make_unique<LLVMContext>();
@@ -759,6 +911,8 @@ const char *usage =
     "  --warp-time                         phase times on standard error\n"
     "  --warp-partition=<n>                IR instructions per partition (default: 14000)\n"
     "  --warp-import=<n>                   largest function imported for inlining (default: 60)\n"
+    "  --warp-stream                       compile one C file while it is parsed (experimental)\n"
+    "  --warp-check-ir                     the same, and compare all IR with that of the whole file\n"
     "  --warp-verify                       run the IR verifier on every partition\n"
     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
 
@@ -802,7 +956,9 @@ int main(int argc, char **argv) {
     else if (a.starts_with("-j")) number(a.drop_front(2), opts.jobs);
     else if (a == "--warp-time") opts.time = true;
     else if (a == "--warp-verify") opts.verify = true;
-    else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight);
+    else if (a == "--warp-stream") opts.stream = true;
+    else if (a == "--warp-check-ir") opts.stream = opts.checkIr = true;
+    else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
     else if (a.consume_front("--warp-import=")) number(a, opts.importLimit);
     else if (a.consume_front("--warp-pipeline=")) {
       if (a == "fast") opts.pipeline = Pipeline::Fast;
@@ -881,6 +1037,14 @@ int main(int argc, char **argv) {
 
   bool failed = false;
   for (Unit &u : units) {
+    if (u.stream && !u.stream->cancel) {
+      if (u.ok && opts.checkIr)
+        if (std::string e = checkStream(u, clang); !e.empty()) u.errors.push_back(e);
+      for (auto &piece : u.stream->pieces) {
+        u.objects.push_back(std::move(piece.object));
+        if (!piece.error.empty()) u.errors.push_back(piece.error);
+      }
+    }
     errs() << u.diagnostics;
     failed |= !u.ok;
     for (const std::string &e : u.errors)
@@ -929,6 +1093,10 @@ int main(int argc, char **argv) {
     ok = linkInProcess(v);
   }
   cleanup();
+  if (opts.time || opts.checkIr)
+    for (auto &n : stats.notes) errs() << "clang-warp: not streamed: " << n << "\n";
+  std::sort(stats.trace.begin(), stats.trace.end());
+  for (auto &line : stats.trace) errs() << line << "\n";
   if (opts.time) {
     errs() << format("clang-warp: %u files, %llu IR instructions, %u partitions, %u locals shared, "
                      "%llu instructions imported (%.0f%%), %u threads\n",
