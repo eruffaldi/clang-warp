@@ -121,7 +121,8 @@ For comparison, on the same machine: clang 15.94 s, FTLC 0.33 s.
 
 # Result R2 
 
-eruffaldi@MMI-1395:clang-warp [main]$ docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/threads.sh
+docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/threads.sh
+
 mode    memory     threads    front  longest    total
 usual   glibc            1    0.625    0.430    7.796
 usual   glibc            4    0.631    0.461    2.676
@@ -154,4 +155,40 @@ stream  mimalloc         8    1.301    0.640    1.654
 stream  mimalloc        10    1.442    0.684    1.663
 stream  mimalloc        12    1.507    0.778    1.743
 stream  mimalloc        16    1.412    0.728    1.620
+stream  mimalloc        22    1.413    0.755    1.627
+
+# Result R3 scaling
+
+docker run --rm -v "$PWD/bench:/b" clang-warp bash /b/threads.sh
+
+mode    memory     threads    front  longest    total
+usual   glibc            1    0.625    0.430    7.796
+usual   glibc            4    0.631    0.461    2.676
+usual   glibc            6    0.627    0.639    2.335
+usual   glibc            8    0.618    0.566    2.019
+usual   glibc           10    0.628    0.737    2.056
+usual   glibc           12    0.700    0.728    1.987
+usual   glibc           16    0.699    0.971    1.998
+usual   glibc           22    0.685    1.201    2.011
+stream  glibc            1    0.767    0.390    7.719
+stream  glibc            4    0.840    0.404    2.032
+stream  glibc            6    1.073    0.519    1.847
+stream  glibc            8    1.293    0.604    1.629
+stream  glibc           10    1.363    0.742    1.592
+stream  glibc           12    1.355    0.684    1.574
+stream  glibc           16    1.360    0.636    1.582
+stream  glibc           22    1.324    0.682    1.547
+usual   mimalloc         1    0.605    0.419    7.575
+usual   mimalloc         4    0.627    0.502    2.707
+usual   mimalloc         6    0.598    0.645    2.508
+usual   mimalloc         8    0.674    0.664    2.238
+usual   mimalloc        10    0.711    0.684    2.028
+usual   mimalloc        12    0.621    0.869    1.980
+usual   mimalloc        16    0.658    0.998    2.042
+usual   mimalloc        22    0.658    1.111    1.891
+stream  mimalloc         1    0.834    0.357    7.159
+stream  mimalloc         4    1.021    0.503    2.401
+stream  mimalloc         6    1.129    0.622    1.974
+stream  mimalloc         8    1.301    0.640    1.654
+stream  mimalloc        10    1.442    0.684    1.663
 stream  mimalloc        22    1.413    0.755    1.627
