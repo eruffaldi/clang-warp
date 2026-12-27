@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -80,6 +81,7 @@ struct Config {
   bool time = false, verify = false;
   uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
   unsigned importLimit = 60;    // largest callee imported from another partition, same unit
+  unsigned followLimit = 60;    // largest local callee that joins its only caller when that is huge
 } opts;
 
 using Clock = std::chrono::steady_clock;
@@ -88,6 +90,7 @@ double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::
 struct Stats {
   std::mutex m;
   double front = 0, plan = 0, write = 0, read = 0, opt = 0, codegen = 0, longest = 0;
+  std::string longestName;  // largest function of the slowest partition
   uint64_t insts = 0, imported = 0;
   unsigned parts = 0, promoted = 0;
   void add(double &slot, double v) {
@@ -101,7 +104,8 @@ struct Stats {
 class Pool {
   std::mutex m;
   std::condition_variable wake, idle;
-  std::deque<std::function<void()>> front, back;  // front ends start before partitions
+  std::deque<std::function<void()>> front;  // front ends start before partitions
+  std::multimap<uint64_t, std::function<void()>, std::greater<>> back;  // partitions, heaviest first
   unsigned running = 0;
   bool stop = false;
   std::vector<pthread_t> threads;
@@ -114,10 +118,15 @@ class Pool {
     std::unique_lock<std::mutex> l(m);
     for (;;) {
       wake.wait(l, [&] { return stop || !front.empty() || !back.empty(); });
-      auto &q = !front.empty() ? front : back;
-      if (q.empty()) return;
-      auto job = std::move(q.front());
-      q.pop_front();
+      if (front.empty() && back.empty()) return;
+      std::function<void()> job;
+      if (!front.empty()) {
+        job = std::move(front.front());
+        front.pop_front();
+      } else {
+        job = std::move(back.begin()->second);
+        back.erase(back.begin());
+      }
       ++running;
       l.unlock();
       job();
@@ -146,10 +155,17 @@ public:
     wake.notify_all();
     for (pthread_t t : threads) pthread_join(t, nullptr);
   }
-  void add(std::function<void()> f, bool isFront) {
+  void addFrontEnd(std::function<void()> f) {
     {
       std::lock_guard<std::mutex> l(m);
-      (isFront ? front : back).push_back(std::move(f));
+      front.push_back(std::move(f));
+    }
+    wake.notify_one();
+  }
+  void addPartition(uint64_t weight, std::function<void()> f) {
+    {
+      std::lock_guard<std::mutex> l(m);
+      back.emplace(weight, std::move(f));
     }
     wake.notify_one();
   }
@@ -168,6 +184,8 @@ enum Role : uint8_t { Drop, Own, Import, Copy };
 struct Plan {
   unsigned nparts = 1;
   std::vector<std::vector<uint8_t>> role;  // [partition][global]
+  std::vector<uint64_t> weight;            // [partition]: the heaviest start first
+  std::vector<std::string> largest;        // [partition]: name of its largest function, for --warp-time
   bool single = false;
 };
 
@@ -322,30 +340,39 @@ struct Planner {
         for (unsigned r : refs[i])
           if (pinned[r] && r != i) join(i, r);
     }
-    // A local function with one caller belongs with that caller: it will be inlined there.
+    // A local function with one caller belongs with that caller, if it is small enough to be inlined there or the
+    // group stays small. Without the limit, a huge function (an interpreter loop) would collect a whole call tree
+    // and become the partition that everything else waits for.
+    std::vector<uint64_t> groupWeight(n, 0);
+    for (unsigned i = 0; i < n; ++i) groupWeight[find(i)] += weight[i];
     std::vector<int> user(n, -1);
     std::vector<uint32_t> uses(n, 0);
     for (unsigned i = 0; i < n; ++i)
       for (unsigned r : refs[i]) ++uses[r], user[r] = int(i);
-    for (unsigned i = 0; i < n; ++i)
-      if (gv[i]->hasLocalLinkage() && uses[i] == 1 && !copy[i] && isa<Function>(gv[i])
-          && isa<Function>(gv[user[i]]) && weight[i] < opts.partWeight / 8)
-        join(i, unsigned(user[i]));
+    for (unsigned i = 0; i < n; ++i) {
+      if (!gv[i]->hasLocalLinkage() || uses[i] != 1 || !isa<Function>(gv[i]) || !isa<Function>(gv[user[i]])) continue;
+      unsigned a = find(i), b = find(unsigned(user[i]));
+      if (a == b) continue;
+      uint64_t both = groupWeight[a] + groupWeight[b];
+      if (groupWeight[a] > opts.followLimit && both > opts.partWeight / 2) continue;
+      join(a, b);
+      groupWeight[find(a)] = both;
+    }
 
     // Source order keeps neighbours (and their shared static helpers) together.
-    std::vector<uint64_t> groupWeight(n, 0);
-    for (unsigned i = 0; i < n; ++i) groupWeight[find(i)] += weight[i];
     std::vector<int> part(n, -1);
     uint64_t target = total / p.nparts + 1, acc = 0;
-    int cur = 0;
+    int cur = 0, next = 0;
     for (unsigned i = 0; i < n; ++i) {
       unsigned g = find(i);
       if (part[g] < 0) {
-        if (groupWeight[g]) {
-          if (acc && acc + groupWeight[g] / 2 > target) ++cur, acc = 0;
+        if (groupWeight[g] > target / 2) {  // heavy: a partition of its own
+          part[g] = ++next;
+        } else {
+          if (acc && acc + groupWeight[g] / 2 > target) cur = ++next, acc = 0;
           acc += groupWeight[g];
+          part[g] = cur;
         }
-        part[g] = cur;
       }
       part[i] = part[g];
     }
@@ -360,7 +387,7 @@ struct Planner {
             if (!shared) part[r] = part[i];
           }
         }
-    p.nparts = unsigned(cur) + 1;
+    p.nparts = unsigned(next) + 1;
 
     // Roles, imports, and which locals are seen from another partition.
     p.role.assign(p.nparts, std::vector<uint8_t>(n, Drop));
@@ -369,6 +396,12 @@ struct Planner {
       if (gv[i]->hasAvailableExternallyLinkage()) continue;
       p.role[part[i]][i] = Own;
     }
+    p.largest.resize(p.nparts);
+    std::vector<uint32_t> top(p.nparts, 0);
+    p.weight.assign(p.nparts, 0);
+    for (unsigned i = 0; i < n; ++i) p.weight[part[i]] += weight[i];
+    for (unsigned i = 0; i < n; ++i)
+      if (weight[i] > top[part[i]]) top[part[i]] = weight[i], p.largest[part[i]] = gv[i]->getName().str();
     std::vector<uint8_t> crossed(n, 0);
     uint64_t imported = 0;
     for (unsigned k = 0; k < p.nparts; ++k) {
@@ -635,7 +668,7 @@ void runPartition(Unit &u, unsigned k) {
     u.errors[k] = "code generation failed";
   double took = since(t);
   std::lock_guard<std::mutex> l(stats.m);
-  stats.longest = std::max(stats.longest, took);
+  if (took > stats.longest) stats.longest = took, stats.longestName = u.plan.largest[k];
 }
 
 void runUnit(Unit &u, const std::string &self, Pool &pool) {
@@ -687,7 +720,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
     w.writeStrtab();
   }
   stats.add(stats.write, since(t2));
-  for (unsigned k = 0; k < n; ++k) pool.add([&u, k] { runPartition(u, k); }, false);
+  for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
 }
 
 // ---------------------------------------------------------------- linking
@@ -731,7 +764,23 @@ const char *usage =
 
 }  // namespace
 
+// Many threads that grow their heaps 4 KiB at a time contend for the process's memory map. glibc can ask for huge
+// pages instead, but only through its environment variable, read at start-up: so set it and start again. Small
+// inputs skip this, since the second start costs about 10 ms.
+static void useHugePages(int argc, char **argv) {
+  if (std::getenv("GLIBC_TUNABLES")) return;
+  uint64_t bytes = 0;
+  for (int i = 1; i < argc; ++i) {
+    uint64_t size = 0;
+    if (argv[i][0] != '-' && !sys::fs::is_directory(argv[i]) && !sys::fs::file_size(argv[i], size)) bytes += size;
+  }
+  if (bytes < 256 * 1024) return;
+  setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1", 1);
+  execv("/proc/self/exe", argv);  // on failure, go on without
+}
+
 int main(int argc, char **argv) {
+  useHugePages(argc, argv);
   auto start = Clock::now();
   InitLLVM init(argc, argv);
   InitializeNativeTarget();
@@ -825,7 +874,7 @@ int main(int argc, char **argv) {
 
   {
     Pool pool(opts.jobs);
-    for (Unit &u : units) pool.add([&u, &clang, &pool] { runUnit(u, clang, pool); }, true);
+    for (Unit &u : units) pool.addFrontEnd([&u, &clang, &pool] { runUnit(u, clang, pool); });
     pool.wait();
   }
   double compiled = since(start);
@@ -890,7 +939,7 @@ int main(int argc, char **argv) {
            << format("  plan      %7.3f s\n  serialize %7.3f s\n", stats.plan, stats.write)
            << format("  read      %7.3f s\n  optimize  %7.3f s\n  codegen   %7.3f s\n", stats.read, stats.opt,
                      stats.codegen)
-           << format("  longest partition %.3f s\n", stats.longest)
+           << format("  longest partition %.3f s, with %s\n", stats.longest, stats.longestName.c_str())
            << format("  link      %7.3f s   (wall)\n  total     %7.3f s   (wall; compiled by %.3f s)\n", since(t),
                      since(start), compiled);
   }

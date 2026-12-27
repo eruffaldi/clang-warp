@@ -65,8 +65,10 @@ Options are clang's; `clang-warp++` links the C++ library. `CC=clang-warp CXX=cl
 | clang-warp fast | 1.97 s (8.1x) | +5.6% | 4.37 s (4.1x) | +7.4% |
 | FTLC 0.4.25 | 0.33 s (49x) | +1.3% | 0.73 s (25x) | +1.7% |
 
-With 22 threads the build is as long as its critical path: the serial front end (0.7 s) plus the longest partition
-(1.2 s). More threads do not help; shorter partitions and a cheaper instruction selector would.
+These results are from the first version. Its build with 22 threads was as long as its critical path: the serial
+front end (0.7 s) plus the longest partition (1.2 s). That partition held `sqlite3VdbeExec` and the 89 functions
+that only it called; the planner now lets just the small ones follow a huge caller, which cuts the longest
+partition from about 1.2 s to 0.5 s on the 2-thread machine. The 22-thread results have not been measured again.
 
 ## Checks
 
