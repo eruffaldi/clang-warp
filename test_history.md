@@ -42,11 +42,11 @@ SQLite with `--warp-stream`, mean and standard deviation of 8 builds. Not measur
 |---|---|---|---|---|
 | none | 1.00 +- 0.03 s | | 5.97 +- 0.16 s | 531.2 M |
 | `--warp-late-copies` | 0.93 +- 0.11 s | 0.48 s | 6.13 +- 0.22 s | 531.2 M |
-| `--warp-no-lifetimes` | 1.03 +- 0.11 s | | 5.96 +- 0.26 s | 519.4 M (-2.2%) |
+| [no lifetime markers](alternative/no-lifetimes.md) | 1.03 +- 0.11 s | | 5.96 +- 0.26 s | 519.4 M (-2.2%) |
 | both | 0.82 +- 0.03 s | 0.49 s | 6.01 +- 0.13 s | |
 
 The copies move work off the front end but add more than they save, so they can only pay with threads to spare. Without
-lifetime markers the build is no faster, but SQLite runs fewer instructions; its stack use was not measured.
+lifetime markers the build is no faster; that option is no longer in the program.
 `--warp-front-core` cannot be judged with two equal cores. With all options the IR check finds 0 wrong definitions and
 copies, and `tests/run.sh` passes.
 
