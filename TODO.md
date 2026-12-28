@@ -2,29 +2,48 @@
 
 What was measured and decided so far is in [test_history.md](test_history.md).
 
-- [ ] **Measure the two front-end options on the 22-thread machine.** With `--warp-stream` and the optimized LLVM the
-  front end is 0.84 s of the 1.03 s. `stream-core` and `stream-late` turn on one option each, `stream-all`
-  both. If they gain nothing, move them to `alternative/`. The machine should do nothing else.
+## Tests on the 22-thread machine
+
+The machine should do nothing else meanwhile. Add each table to `test_history.md`, as R5, R6 and R7.
+
+- [ ] **0. Before `git pull`**: name the optimized LLVM 18 that is still in the build cache, so as not to build it again.
+  If this starts a long build, the cache is gone: stop it, and leave out `--build-arg LLVM=clang-warp-llvm` in test 1.
 
   ```sh
-  # Before "git pull", if the build cache still has the optimized LLVM: give it a name, so as not to build it again.
   docker build --target build -t clang-warp-llvm -f Dockerfile.pgo .
   git pull
   docker build -t clang-warp .
-  docker build --build-arg LLVM=clang-warp-llvm -t clang-warp-pgo -f Dockerfile.pgo .
-  docker run --rm -e COMPILERS="warp-balanced warp-stream stream-core stream-late stream-all ftlc" clang-warp-pgo
   ```
 
-- [ ] **LLVM 23.1.8 on the 22-thread machine.** On 2 threads it builds SQLite 13% faster with `--warp-stream`. It builds
-  LLVM twice, as the first time.
+- [ ] **1. R5: the final benchmark, on LLVM 18.** About 12 minutes. It gives mean, standard deviation and worst case for
+  the first time. Expected: about 1.04 s for `warp-stream` and 1.36 s for `warp-balanced`.
 
   ```sh
-  docker build -t clang-warp .
-  docker build --build-arg VERSION=23 -t clang-warp-pgo23 -f Dockerfile.pgo .
+  docker build --build-arg LLVM=clang-warp-llvm -t clang-warp-pgo -f Dockerfile.pgo .
+  docker run --rm clang-warp-pgo
+  ```
+
+- [ ] **2. R6: the two front-end options.** `stream-core` gives the front end a core of its own, `stream-late` lets other
+  threads make the inlining copies, `stream-all` does both. If they are not faster than `warp-stream`, move them to
+  `alternative/`.
+
+  ```sh
+  docker run --rm -e COMPILERS="warp-stream stream-core stream-late stream-all" clang-warp-pgo
+  ```
+
+- [ ] **3. R7: LLVM 23.1.8.** The build is long, as the first time: it builds LLVM twice. The image has never been built
+  from start to end. Expected: about 0.9 s for `warp-stream`, and programs slightly faster than in R5.
+
+  ```sh
+  docker build --progress=plain --build-arg VERSION=23 -t clang-warp-pgo23 -f Dockerfile.pgo .
   docker run --rm -e COMPILERS="clang clang-23 warp-full warp-balanced warp-stream ftlc" clang-warp-pgo23
   ```
 
+In each table every result must say `same` or `pass`, and every IR check `0 wrong`.
+
+## Then
+
+- [ ] Write the new times in the README; if R7 confirms the gain, make LLVM 23 the default.
 - [ ] **Make `--warp-stream` the default** where it helps: few, large C files. With the optimized LLVM it is 24% faster on
   SQLite and 3% slower on Lua, whose 33 files already compile in parallel.
-- [ ] **Link-time optimization of LLVM**, on top of the profile, to reduce the work further. Not written yet; to build and
-  measure on the 22-thread machine.
+- [ ] **Link-time optimization of LLVM**, on top of the profile, to reduce the work further. Not written yet.
