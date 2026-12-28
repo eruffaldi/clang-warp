@@ -73,15 +73,14 @@ public:
     gen.reset();
     context = std::make_unique<LLVMContext>();
     context->setDiscardValueNames(true);
-    gen.reset(clang::CreateLLVMCodeGen(ci.getDiagnostics(), file, &ci.getVirtualFileSystem(), ci.getHeaderSearchOpts(),
-                                       ci.getPreprocessorOpts(), ci.getCodeGenOpts(), *context));
+    gen = codeGenerator(ci, file, *context);
   }
   void Initialize(clang::ASTContext &c) override { gen->Initialize(c); }
   void HandleInlineFunctionDefinition(clang::FunctionDecl *f) override { gen->HandleInlineFunctionDefinition(f); }
   void HandleInterestingDecl(clang::DeclGroupRef g) override { HandleTopLevelDecl(g); }
   void HandleTagDeclDefinition(clang::TagDecl *t) override { gen->HandleTagDeclDefinition(t); }
   void HandleTagDeclRequiredDefinition(const clang::TagDecl *t) override { gen->HandleTagDeclRequiredDefinition(t); }
-  void CompleteExternalDeclaration(clang::VarDecl *v) override { gen->CompleteExternalDeclaration(v); }
+  void CompleteExternalDeclaration(ExternalDecl *v) override { gen->CompleteExternalDeclaration(v); }
 
   void CompleteTentativeDefinition(clang::VarDecl *v) override {
     flush();
@@ -286,7 +285,7 @@ private:
   void close(bool last) {
     gen->HandleTranslationUnit(ci.getASTContext());  // emits what was delayed, and the module's metadata
     auto c = std::make_unique<Chunk>();
-    c->module.reset(gen->ReleaseModule());
+    c->module = std::unique_ptr<Module>(gen->ReleaseModule());
     if (!c->module) return refuse("no module");
     auto small = settle(*c->module, c->original);
     c->largest = std::move(largest);

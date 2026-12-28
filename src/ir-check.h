@@ -85,7 +85,9 @@ class IrHash {
     } else {
       if (auto *e = dyn_cast<ConstantExpr>(c)) {
         h = mix(h, e->getOpcode());
+#if LLVM_VERSION_MAJOR == 18  // later, constants hold no comparisons
         if (e->isCompare()) h = mix(h, e->getPredicate());
+#endif
         if (auto *gep = dyn_cast<GEPOperator>(e)) h = mix(mix(h, type(gep->getSourceElementType())), gep->isInBounds());
       }
       for (const Use &u : c->operands()) h = mix(h, constant(cast<Constant>(u.get())));

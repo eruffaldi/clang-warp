@@ -59,6 +59,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Linker/IRMover.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -82,6 +83,8 @@ extern "C" int __llvm_profile_write_file(void);
 #endif
 
 using namespace llvm;
+
+#include "llvm-version.h"
 
 namespace {
 
@@ -570,12 +573,14 @@ BackendOptions backendOptions(clang::CompilerInstance &ci) {
   t.NoZerosInBSS = cg.NoZeroInitializedInBSS;
   t.EmitStackSizeSection = cg.StackSizeSection;
   t.EmitAddrsig = false;
+#if LLVM_VERSION_MAJOR == 18  // later, only attributes and flags in the IR say this
   t.UnsafeFPMath = lo.AllowFPReassoc && lo.AllowRecip && lo.NoSignedZero && lo.ApproxFunc
                    && lo.getDefaultFPContractMode() == clang::LangOptions::FPM_Fast;
   t.ApproxFuncFPMath = lo.ApproxFunc;
   t.NoInfsFPMath = lo.NoHonorInfs;
   t.NoNaNsFPMath = lo.NoHonorNaNs;
   t.NoSignedZerosFPMath = lo.NoSignedZero;
+#endif
   t.AllowFPOpFusion = lo.getDefaultFPContractMode() == clang::LangOptions::FPM_Fast ? FPOpFusion::Fast
                                                                                    : FPOpFusion::Standard;
   t.DebuggerTuning = cg.getDebuggerTuning();
@@ -594,10 +599,10 @@ const char *balancedPipeline =
 
 bool compileModule(Module &m, const BackendOptions &b, SmallVectorImpl<char> &object, std::string &error) {
   auto t0 = Clock::now();
-  const Target *target = TargetRegistry::lookupTarget(b.triple, error);
+  const Target *target = TargetRegistry::lookupTarget(TripleArg(b.triple), error);
   if (!target) return false;
   std::unique_ptr<TargetMachine> tm(
-      target->createTargetMachine(b.triple, b.cpu, b.features, b.target, b.reloc, b.code, b.level));
+      target->createTargetMachine(TripleArg(b.triple), b.cpu, b.features, b.target, b.reloc, b.code, b.level));
   m.setDataLayout(tm->createDataLayout());
   TargetLibraryInfoImpl tlii{Triple(b.triple)};
   if (!b.simplifyLibCalls) tlii.disableAllFunctions();
@@ -620,7 +625,7 @@ bool compileModule(Module &m, const BackendOptions &b, SmallVectorImpl<char> &ob
     if (b.opt == 0) {
       mpm = pb.buildO0DefaultPipeline(OptimizationLevel::O0);
     } else if (opts.pipeline == Pipeline::Full) {
-      OptimizationLevel l = b.size == 2 ? OptimizationLevel::Oz : b.size == 1 ? OptimizationLevel::Os
+      OptimizationLevel l = b.size    ? sizeLevel(b.size)
                           : b.opt == 1  ? OptimizationLevel::O1 : b.opt == 2  ? OptimizationLevel::O2
                                                                               : OptimizationLevel::O3;
       mpm = pb.buildPerModuleDefaultPipeline(l);
@@ -752,11 +757,9 @@ bool runStream(Unit &u, const std::string &self, Pool &pool) {
   std::string text;
   raw_string_ostream os(text);
   clang::CompilerInstance ci;
-  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
-  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
-  clang::DiagnosticsEngine diags(ids, dopts, new clang::IgnoringDiagConsumer);
-  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return false;
-  ci.createDiagnostics(new clang::TextDiagnosticPrinter(os, &ci.getDiagnosticOpts()));
+  OptionDiagnostics diags(nullptr);
+  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, *diags, self.c_str())) return false;
+  ci.createDiagnostics(printer(os, ci));
   const clang::LangOptions &lo = ci.getLangOpts();
   if (lo.CPlusPlus || lo.ObjC || lo.OpenMP || lo.CUDA || lo.OpenCL || lo.Blocks) return refuse("not plain C");
   if (ci.getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo) return refuse("-g");
@@ -812,10 +815,8 @@ std::string checkStream(Unit &u, const std::string &self) {
   LLVMContext ctx;
   ctx.setDiscardValueNames(true);
   clang::CompilerInstance ci;
-  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
-  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
-  clang::DiagnosticsEngine diags(ids, dopts, new clang::IgnoringDiagConsumer);
-  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return "arguments";
+  OptionDiagnostics diags(nullptr);
+  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, *diags, self.c_str())) return "arguments";
   ci.createDiagnostics(new clang::IgnoringDiagConsumer);
   ci.getCodeGenOpts().DisableLLVMPasses = true;
   clang::EmitLLVMOnlyAction whole(&ctx);
@@ -861,12 +862,9 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   auto ctx = std::make_unique<LLVMContext>();
   ctx->setDiscardValueNames(true);
   clang::CompilerInstance ci;
-  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
-  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
-  auto *early = new clang::TextDiagnosticPrinter(os, dopts.get());
-  clang::DiagnosticsEngine diags(ids, dopts, early);
-  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, diags, self.c_str())) return;
-  ci.createDiagnostics(new clang::TextDiagnosticPrinter(os, &ci.getDiagnosticOpts()));
+  OptionDiagnostics diags(&os);
+  if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, *diags, self.c_str())) return;
+  ci.createDiagnostics(printer(os, ci));
   ci.getCodeGenOpts().DisableLLVMPasses = true;
   ci.getFrontendOpts().DisableFree = false;
   clang::EmitLLVMOnlyAction action(ctx.get());
@@ -1014,10 +1012,8 @@ int main(int argc, char **argv) {
   args.insert(args.end(), user.begin(), user.end());
   args.push_back("-fuse-ld=lld");
   args.push_back("-Qunused-arguments");
-  IntrusiveRefCntPtr<clang::DiagnosticOptions> dopts(new clang::DiagnosticOptions);
-  dopts->ShowColors = errs().has_colors();
-  IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs);
-  clang::DiagnosticsEngine diags(ids, dopts, new clang::TextDiagnosticPrinter(errs(), dopts.get()));
+  OptionDiagnostics options(&errs(), errs().has_colors());
+  clang::DiagnosticsEngine &diags = *options;
   clang::driver::Driver driver(clang, sys::getDefaultTargetTriple(), diags);
   driver.setCheckInputsExist(true);
   std::unique_ptr<clang::driver::Compilation> comp(driver.BuildCompilation(args));
