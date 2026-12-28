@@ -39,6 +39,16 @@ The machine should do nothing else meanwhile. Add each table to `test_history.md
   docker run --rm -e COMPILERS="clang clang-23 warp-full warp-balanced warp-stream ftlc" clang-warp-pgo23
   ```
 
+- [ ] **4. R8: a large C++ file.** Rebuild first, as in test 0 and 1. Expected with 22 threads: from about 8 to 3 or 4 s.
+
+  ```sh
+  git clone --depth 1 -b 11.0.2 https://github.com/fmtlib/fmt && cd fmt
+  for c in "clang++-18" "clang-warp++ --warp-time"; do
+    time docker run --rm -v "$PWD:/work" clang-warp-pgo $c -O3 -std=c++20 -w -Iinclude -Itest -Itest/gtest \
+      -c test/format-test.cc -o /tmp/x.o
+  done
+  ```
+
 In each table every result must say `same` or `pass`, and every IR check `0 wrong`.
 
 ## Then

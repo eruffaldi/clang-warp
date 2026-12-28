@@ -50,6 +50,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -306,6 +307,25 @@ struct Planner {
     return true;
   }
 
+  // Module-level assembly can name any local symbol, so in general it forbids partitions. One form is harmless, and
+  // <iostream> has it since GCC 13: ".globl name" for a symbol that is not local here. Each partition repeats it.
+  bool divisibleAsm() const {
+    SmallVector<StringRef, 4> lines;
+    std::string text = moduleAsm(m);
+    SplitString(text, lines, "\n;");
+    for (StringRef l : lines) {
+      l = l.trim();
+      if (l.empty()) continue;
+      if (!l.consume_front(".globl")) return false;
+      if (l.empty() || !isSpace(l.front())) return false;
+      l = l.trim();
+      if (l.empty() || !all_of(l, [](char ch) { return isAlnum(ch) || ch == '_' || ch == '$' || ch == '.'; })) return false;
+      for (const std::string &name : {l.str(), "\1" + l.str()})  // clang marks names given with asm("...")
+        if (const GlobalValue *g = m.getNamedValue(name); g && g->hasLocalLinkage()) return false;
+    }
+    return true;
+  }
+
   Plan run(StringRef uniq) {
     Plan p;
     scan();
@@ -316,8 +336,8 @@ struct Planner {
       stats.insts += total;
     }
     p.nparts = unsigned(std::clamp<uint64_t>((total + opts.partWeight / 2) / opts.partWeight, 1, 128));
-    // Module-level assembly can name any local symbol, and ifunc resolvers must stay with their users.
-    if (p.nparts == 1 || !m.getModuleInlineAsm().empty() || !m.ifunc_empty()) {
+    // ifunc resolvers must stay with their users.
+    if (p.nparts == 1 || !divisibleAsm() || !m.ifunc_empty()) {
       p.nparts = 1, p.single = true;
       return p;
     }

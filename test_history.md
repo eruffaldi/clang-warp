@@ -32,6 +32,7 @@ file, `-O3 -march=haswell`, unless noted. December 2026.
 | Split the work better, or move it to other threads? | R3: the processor is the limit | no: reduce the work |
 | LLVM optimized with a profile? | R4: 1.92 to 1.04 s with `--warp-stream`; same object code | yes, `Dockerfile.pgo` |
 | Move from LLVM 18.1.3 to 23.1.8? | 2 threads: SQLite builds 10 to 13% faster | to confirm on 22 threads |
+| Cut C++ files that include `<iostream>`? | 2 threads: `format-test.cc` of fmt, 9.1 to 6.7 s | yes: see below |
 | Cache compiled partitions for rebuilds? | not measured | no: the use here is building from scratch |
 | Leave out the lifetime markers of local variables? | [alternative/no-lifetimes.md](alternative/no-lifetimes.md) | not adopted |
 
@@ -65,6 +66,21 @@ Checks with LLVM 23: 0 wrong of 2641 definitions and 2604 copies; output indepen
 suite in four modes; zstd compresses and restores a file; SQLite's `veryquick` with `--warp-stream`, 0 errors. fmt 11.0.2
 does not compile with clang 23 itself; 11.1.4 does, so the profile for LLVM 23 should use that one. Here it did not: the
 profile measured above lacks most of fmt's C++.
+
+## fmt, 2 threads
+
+fmt 11.0.2, `-O3 -std=c++20`, optimized LLVM 18. Until now most C++ files were never cut: since GCC 13, `<iostream>` holds one
+line of assembly (`.globl _ZSt21ios_base_library_initv`), and any assembly forbade partitions. Now that one form is allowed.
+
+| `format-test.cc`, 195,416 IR instructions | Before | Now |
+|---|---|---|
+| Partitions | 1 | 15 |
+| Build with 2 threads, Ubuntu's LLVM | 9.1 s | 6.7 s |
+| Critical path, optimized LLVM: front end + longest partition | 2.4 + 5.6 s | 2.3 + 0.45 s |
+
+All of fmt's 14 test programs built both ways give the same results: 444 tests pass. Building each of them, seven files
+at once, takes as long as before on 2 threads (99 s against 101 s): the gain needs more threads than files. Not measured
+on 22 threads yet.
 
 ## Front-end options, 2 threads
 

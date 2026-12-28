@@ -64,3 +64,13 @@ inline std::unique_ptr<clang::CodeGenerator> codeGenerator(clang::CompilerInstan
   return clang::CreateLLVMCodeGen(ci, file, context);
 #endif
 }
+
+inline std::string moduleAsm(const Module &m) {
+#if LLVM_VERSION_MAJOR == 18
+  return m.getModuleInlineAsm();
+#else
+  std::string text;
+  for (const auto &f : m.getModuleInlineAsm()) text += f.Asm;
+  return text;
+#endif
+}
