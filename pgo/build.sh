@@ -3,14 +3,24 @@
 # See LICENSE for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-# Builds clang-warp on an LLVM 18.1.3 that is optimized for it with a profile (PGO).
+# Builds clang-warp on an LLVM that is optimized for it with a profile (PGO).
 #   pgo/build.sh <work dir> [output]          about 10 GB of disk; two LLVM builds: 2 hours on 2 threads
+# LLVM=18 (default): 18.1.3, with the clang 18 of the system for headers and for what clang-warp does not handle.
+# LLVM=23: 23.1.8, which also builds its own clang. It goes to CLANG_DIR (default: llvm-23 next to the output) and
+# must stay there. The system's clang 18 only compiles LLVM. Use another work directory for each version.
 # Steps that are already done in the work directory are not repeated.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"; work=$(cd "$1" && pwd); out=${2:-$work/bin/clang-warp}
 sys=/usr/lib/llvm-18
-commit=c13b7485b87909fcf739f62cfa382b55407433c0  # llvmorg-18.1.3
+LLVM=${LLVM:-18} fmt=11.0.2 clang=$sys
+CLANG_DIR=${CLANG_DIR:-$(dirname "$out")/llvm-23}
+case $LLVM in
+  18) commit=c13b7485b87909fcf739f62cfa382b55407433c0 tables="-DLLVM_TABLEGEN=$sys/bin/llvm-tblgen" ;;  # llvmorg-18.1.3
+  23) commit=8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3 fmt=11.1.4 t=$work/tools/bin  # llvmorg-23.1.8
+      tables="-DLLVM_TABLEGEN=$t/llvm-tblgen -DCLANG_TABLEGEN=$t/clang-tblgen -DLLVM_NATIVE_TOOL_DIR=$t" ;;
+  *) echo "LLVM must be 18 or 23" >&2; exit 2 ;;
+esac
 libs="clangCodeGen clangFrontend clangDriver lldELF LLVMPasses LLVMX86CodeGen LLVMX86AsmParser LLVMX86Disassembler"
 export LLVM_PROFILE_FILE=/dev/null
 
@@ -28,14 +38,14 @@ llvm() {  # directory, cmake options...
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_ENABLE_ZSTD=OFF \
     -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBEDIT=OFF \
     -DLLVM_ENABLE_BINDINGS=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DCLANG_ENABLE_ARCMT=OFF \
-    -DLLVM_TABLEGEN=$sys/bin/llvm-tblgen "$@" >"$dir.log" 2>&1 || { tail -20 "$dir.log"; exit 1; }
-  ninja -C "$dir" $libs >"$dir.ninja.log" 2>&1 || { grep -A3 'error:' "$dir.ninja.log" | head -20; exit 1; }
+ "$@" >"$dir.log" 2>&1 || { tail -20 "$dir.log"; exit 1; }
+  ninja -C "$dir" ${targets:-$libs} >"$dir.ninja.log" 2>&1 || { grep -A3 'error:' "$dir.ninja.log" | head -20; exit 1; }
 }
 link() {  # llvm directory, output, flags...
   local b=$work/$1 o=$2 r=$work/src; shift 2
   mkdir -p "$(dirname "$o")"
   $sys/bin/clang++ -std=c++20 -O3 -fno-rtti -fno-exceptions "$@" -I"$b/include" -I"$r/llvm/include" \
-    -I"$b/tools/clang/include" -I"$r/clang/include" -I"$r/lld/include" -DCLANG_WARP_LLVM_DIR="\"$sys\"" \
+    -I"$b/tools/clang/include" -I"$r/clang/include" -I"$r/lld/include" -DCLANG_WARP_LLVM_DIR="\"$clang\"" \
     -D_GNU_SOURCE -c "$here/src/clang-warp.cpp" -o "$work/clang-warp.o"
   $sys/bin/clang++ "$work/clang-warp.o" -o "$o" -no-pie "$@" -fuse-ld=lld -Wl,--gc-sections \
     -Wl,--start-group "$b"/lib/*.a -Wl,--end-group -lpthread -ldl -lm
@@ -45,7 +55,7 @@ train() {  # not SQLite: that is the benchmark
   local c=$work/bin/clang-warp-gen t=$work/train m l
   mkdir -p "$t" "$work/prof"
   fetch "$t/lua" lua/lua v5.4.7; fetch "$t/zlib" madler/zlib v1.3.1
-  fetch "$t/lz4" lz4/lz4 v1.10.0; fetch "$t/zstd" facebook/zstd v1.5.6; fetch "$t/fmt" fmtlib/fmt 11.0.2
+  fetch "$t/lz4" lz4/lz4 v1.10.0; fetch "$t/zstd" facebook/zstd v1.5.6; fetch "$t/fmt" fmtlib/fmt $fmt
   export LLVM_PROFILE_FILE=$work/prof/%p-%m.profraw
   for m in "--warp-stream --warp-partition=2000" "--warp-partition=3000" "--warp-pipeline=full"; do
     l=$(ls "$t"/lua/*.c | grep -vE '/(onelua|ltests)\.c$')
@@ -62,15 +72,29 @@ train() {  # not SQLite: that is the benchmark
 }
 
 fetch "$work/src" llvm/llvm-project $commit
+if [ "$LLVM" = 23 ]; then
+  echo "0/3 LLVM's own tools"
+  targets="llvm-tblgen clang-tblgen clang-resource-headers" llvm tools
+  clang=$work/tools  # for the headers, until its clang is built
+fi
 if [ ! -s "$work/warp.profdata" ]; then
   echo "1/3 instrumented LLVM"
-  llvm gen -DLLVM_BUILD_INSTRUMENTED=IR -DLLVM_VP_COUNTERS_PER_SITE=6 \
+  llvm gen $tables -DLLVM_BUILD_INSTRUMENTED=IR -DLLVM_VP_COUNTERS_PER_SITE=6 \
     -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG"
   link gen "$work/bin/clang-warp-gen" -fprofile-generate -DCLANG_WARP_PROFILE
   echo "2/3 profile"
   train
 fi
 echo "3/3 optimized LLVM"
-llvm pgo -DLLVM_PROFDATA_FILE="$work/warp.profdata"
+targets="$libs"
+if [ "$LLVM" = 23 ]; then targets="$libs clang"; fi
+llvm pgo $tables -DLLVM_PROFDATA_FILE="$work/warp.profdata"
+if [ "$LLVM" = 23 ]; then
+  clang=$CLANG_DIR
+  mkdir -p "$clang/bin" "$clang/lib"
+  cp "$work/pgo/bin/clang-23" "$clang/bin/clang"
+  ln -sf clang "$clang/bin/clang++"
+  cp -r "$work/pgo/lib/clang" "$clang/lib/"
+fi
 link pgo "$out" -fprofile-instr-use="$work/warp.profdata"
 echo "$out"

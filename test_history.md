@@ -31,8 +31,40 @@ file, `-O3 -march=haswell`, unless noted. December 2026.
 | Fewer threads than cores? | R2, R3: between 8 and 22 the differences are noise | no, keep all |
 | Split the work better, or move it to other threads? | R3: the processor is the limit | no: reduce the work |
 | LLVM optimized with a profile? | R4: 1.92 to 1.04 s with `--warp-stream`; same object code | yes, `Dockerfile.pgo` |
+| Move from LLVM 18.1.3 to 23.1.8? | 2 threads: SQLite builds 10 to 13% faster | to confirm on 22 threads |
 | Cache compiled partitions for rebuilds? | not measured | no: the use here is building from scratch |
 | Leave out the lifetime markers of local variables? | [alternative/no-lifetimes.md](alternative/no-lifetimes.md) | not adopted |
+
+## LLVM 23.1.8 against 18.1.3, 2 threads
+
+Both optimized with a profile, trained in the same way. SQLite and `speedtest1`, linked; mean and standard deviation of 8
+builds (4 for `full`), 11 runs of each program.
+
+| | LLVM 18 | LLVM 23 | |
+|---|---|---|---|
+| `--warp-stream`, total | 3.94 +- 0.23 s | 3.44 +- 0.22 s | -13% |
+| `balanced`, total | 4.39 +- 0.59 s | 3.88 +- 0.50 s | -12% |
+| `full`, total | 5.97 +- 0.08 s | 5.40 +- 0.14 s | -10% |
+| `--warp-stream`, front end | 0.61 +- 0.07 s | 0.70 +- 0.11 s | |
+| `--warp-stream`, optimize | 1.97 +- 0.12 s | 1.75 +- 0.12 s | -11% |
+| `--warp-stream`, codegen | 5.15 +- 0.30 s | 4.30 +- 0.25 s | -17% |
+
+The gain is in the optimizer and, above all, in the code generator. The front end is no faster, perhaps a little slower.
+
+| Program, against clang 18 `-O3` | Instructions | Time |
+|---|---|---|
+| clang 23 | -1.4% | -1.7% +- 0.4 |
+| `balanced`, LLVM 18 | +6.6% | +6.2% +- 0.6 |
+| `balanced`, LLVM 23 | +5.1% | +3.1% +- 0.6 |
+| `--warp-stream`, LLVM 18 | +7.5% | +8.5% +- 0.7 |
+| `--warp-stream`, LLVM 23 | +6.3% | +5.0% +- 0.4 |
+| `full`, LLVM 18 | -0.6% | -0.4% +- 0.4 |
+| `full`, LLVM 23 | -0.1% | -0.1% +- 0.6 |
+
+Checks with LLVM 23: 0 wrong of 2641 definitions and 2604 copies; output independent of `-j`; `tests/run.sh`; Lua's test
+suite in four modes; zstd compresses and restores a file; SQLite's `veryquick` with `--warp-stream`, 0 errors. fmt 11.0.2
+does not compile with clang 23 itself; 11.1.4 does, so the profile for LLVM 23 should use that one. Here it did not: the
+profile measured above lacks most of fmt's C++.
 
 ## Front-end options, 2 threads
 

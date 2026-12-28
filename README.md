@@ -82,6 +82,11 @@ On 22 threads it saves more: see the results.
 
 SQLite is not in the profile. The object code for it is the same, byte for byte, apart from the version text.
 
+`LLVM=23 pgo/build.sh <work dir>` does the same with LLVM 23.1.8; with Docker, `--build-arg VERSION=23`. On 2 threads
+SQLite then builds 10 to 13% faster than with the optimized LLVM 18, and runs slightly faster too:
+see [test_history.md](test_history.md). Not measured on the 22-thread machine yet. clang-warp's own `CMakeLists.txt` still
+uses the system's LLVM 18.
+
 ## Limits
 
 - `balanced` and `fast` do not vectorize loops: use `full` for numeric code.

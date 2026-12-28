@@ -11,12 +11,19 @@
 #   docker build --target build -t clang-warp-llvm -f Dockerfile.pgo .
 # Then, after it:
 #   docker build -t clang-warp . && docker build --build-arg LLVM=clang-warp-llvm -t clang-warp-pgo -f Dockerfile.pgo .
+#
+# On LLVM 23.1.8, for a second image; its own clang is then "clang-23" in the benchmark:
+#   docker build --build-arg VERSION=23 -t clang-warp-pgo23 -f Dockerfile.pgo .
 ARG LLVM=clang-warp
 FROM ${LLVM} AS build
+ARG VERSION=18
 WORKDIR /clang-warp
 COPY src ./src
 COPY pgo ./pgo
-RUN pgo/build.sh /work /opt/pgo/clang-warp
+RUN if [ $VERSION = 18 ]; then work=/work; else work=/work/$VERSION; fi \
+    && LLVM=$VERSION CLANG_DIR=/usr/local/lib/llvm-23 pgo/build.sh $work /opt/pgo/bin/clang-warp \
+    && mkdir -p /usr/local/lib/llvm-23 && cp -r /usr/local/lib/llvm-23 /opt/pgo/lib-llvm-23
 
 FROM clang-warp
-COPY --from=build /opt/pgo/ /usr/local/bin/
+COPY --from=build /opt/pgo/bin/ /usr/local/bin/
+COPY --from=build /opt/pgo/lib-llvm-23 /usr/local/lib/llvm-23
