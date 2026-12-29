@@ -82,6 +82,24 @@ All of fmt's 14 test programs built both ways give the same results: 444 tests p
 at once, takes as long as before on 2 threads (99 s against 101 s): the gain needs more threads than files. Not measured
 on 22 threads yet.
 
+## The whole program as one, 2 threads
+
+`--warp-whole` joins the IR of all files in memory, makes local what no library can see, drops what nobody uses, and cuts the
+result into partitions. Functions of up to 300 IR instructions are copied for inlining, not 60: with 60, Lua gained almost
+nothing. Lua 5.4, 33 files in one command, `-O3`, optimized LLVM 18, mean of 8 builds and 15 runs, against clang `-O3`:
+
+| | Build | Program, time | Instructions |
+|---|---|---|---|
+| clang | 3.82 s | | |
+| clang ThinLTO | 4.66 s | -8.2% | -10.3% |
+| `balanced` | 1.20 s | +5.8% | +6.8% |
+| `balanced`, whole | 1.82 s | -1.3% | -1.4% |
+| `full`, whole | 3.12 s | -8.4% | -11.0% |
+| FTLC | 0.23 s | -8.3% | -8.5% |
+
+Clang's own LTO, measured earlier: 5.87 s, -12.1%, -14.1%. "Program" is a small benchmark of recursion and sorting. Lua's
+suite passes in both modes, fmt's `format-test` in `balanced`; `tests/units.sh` compares the rules of translation units.
+
 ## Front-end options, 2 threads
 
 SQLite with `--warp-stream`, mean and standard deviation of 8 builds. Not measured on the reference machine yet.

@@ -63,6 +63,7 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Linker/IRMover.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
@@ -74,6 +75,8 @@
 #include "llvm/Support/xxhash.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
+#include "llvm/Transforms/IPO/Internalize.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -98,10 +101,12 @@ struct Config {
   Pipeline pipeline = Pipeline::Balanced;
   bool time = false, verify = false;
   bool stream = false, checkIr = false;
+  bool whole = false;  // all files of the command as one program
   bool frontCore = false, lateCopies = false;  // experiments
   uint64_t chunkWeight = 4000;  // the same for --warp-stream: smaller, so that the last chunk ends soon
   uint64_t partWeight = 14000;  // IR instructions per partition, before optimization
   unsigned importLimit = 60;    // largest callee imported from another partition, same unit
+  bool importSet = false;
   unsigned followLimit = 60;    // largest local callee that joins its only caller when that is huge
 } opts;
 
@@ -110,6 +115,7 @@ double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::
 
 struct Stats {
   std::mutex m;
+  double merge = 0;
   double front = 0, plan = 0, write = 0, read = 0, opt = 0, codegen = 0, longest = 0;
   std::string longestName;  // largest function of the slowest partition
   uint64_t insts = 0, imported = 0;
@@ -894,6 +900,18 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   u.backend = backendOptions(ci);
   double front = since(t0);
 
+  if (opts.whole) {
+    auto t = Clock::now();
+    BitcodeWriter w(u.bitcode);
+    w.writeModule(*m, /*ShouldPreserveUseListOrder=*/false);
+    w.writeSymtab();
+    w.writeStrtab();
+    std::lock_guard<std::mutex> l(stats.m);
+    stats.front += front, stats.write += since(t);
+    u.ok = true;
+    return;
+  }
+
   auto t1 = Clock::now();
   SHA1 h;
   h.update(m->getSourceFileName());
@@ -923,6 +941,73 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   }
   stats.add(stats.write, since(t2));
   for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
+}
+
+// ---------------------------------------------------------------- the whole program as one module
+
+// Joins the modules of all files in units[0], then cuts the result as it would a single file. When nothing else can see
+// the program's symbols ("closed"), they become local, and what nobody uses disappears.
+// Returns why it was not possible, or nothing.
+std::string runWhole(std::deque<Unit> &units, bool closed, Pool &pool) {
+  auto t = Clock::now();
+  Unit &u = units[0];
+  for (Unit &x : units) {
+    const BackendOptions &a = u.backend, &b = x.backend;
+    if (a.triple != b.triple || a.cpu != b.cpu || a.features != b.features || a.opt != b.opt || a.size != b.size
+        || a.reloc != b.reloc || a.code != b.code || a.simplifyLibCalls != b.simplifyLibCalls)
+      return "the files have different options";
+  }
+  LLVMContext ctx;
+  ctx.setDiscardValueNames(true);
+  auto all = std::make_unique<Module>("whole", ctx);
+  Linker linker(*all);
+  for (size_t i = 0; i < units.size(); ++i) {
+    auto m = parseBitcodeFile(MemoryBufferRef(StringRef(units[i].bitcode.data(), units[i].bitcode.size()), "file"), ctx);
+    if (!m) return toString(m.takeError());
+    if (!i) {
+      all->setDataLayout((*m)->getDataLayout());
+      all->setTargetTriple((*m)->getTargetTriple());
+    }
+    if (linker.linkInModule(std::move(*m))) return "the files cannot be joined";
+    units[i].bitcode = SmallVector<char, 0>();
+  }
+  if (closed) {
+    // A library may call the program's own malloc or memcpy, so names that LLVM knows from libraries stay visible.
+    TargetLibraryInfoImpl known{Triple(u.backend.triple)};
+    internalizeModule(*all, [&](const GlobalValue &g) {
+      LibFunc f;
+      return g.getName() == "main" || known.getLibFunc(g.getName(), f);
+    });
+  }
+  {
+    PassBuilder pb;
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    GlobalDCEPass().run(*all, mam);
+  }
+  u.plan = Planner(*all).run("whole");
+  unsigned n = u.plan.nparts;
+  if (u.plan.weight.empty()) u.plan.weight.assign(n, 1), u.plan.largest.assign(n, "");  // too small to cut
+  u.objects.resize(n);
+  u.errors.resize(n);
+  stats.parts += n;
+  {
+    BitcodeWriter w(u.bitcode);
+    w.writeModule(*all, /*ShouldPreserveUseListOrder=*/false);
+    w.writeSymtab();
+    w.writeStrtab();
+  }
+  stats.merge = since(t);
+  for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
+  pool.wait();
+  return "";
 }
 
 // ---------------------------------------------------------------- linking
@@ -965,6 +1050,7 @@ const char *usage =
     "  --warp-check-ir                     the same, and compare all IR with that of the whole file\n"
     "  --warp-front-core                   with --warp-stream: a fast core of its own for the front end (experiment)\n"
     "  --warp-late-copies                  with --warp-stream: other threads make the inlining copies (experiment)\n"
+    "  --warp-whole                        optimize all files of the command as one program (experiment)\n"
     "  --warp-verify                       run the IR verifier on every partition\n"
     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
 
@@ -1010,10 +1096,11 @@ int main(int argc, char **argv) {
     else if (a == "--warp-verify") opts.verify = true;
     else if (a == "--warp-front-core") opts.frontCore = true;
     else if (a == "--warp-late-copies") opts.lateCopies = true;
+    else if (a == "--warp-whole") opts.whole = true;
     else if (a == "--warp-stream") opts.stream = true;
     else if (a == "--warp-check-ir") opts.stream = opts.checkIr = true;
     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
-    else if (a.consume_front("--warp-import=")) number(a, opts.importLimit);
+    else if (a.consume_front("--warp-import=")) number(a, opts.importLimit), opts.importSet = true;
     else if (a.consume_front("--warp-pipeline=")) {
       if (a == "fast") opts.pipeline = Pipeline::Fast;
       else if (a == "balanced") opts.pipeline = Pipeline::Balanced;
@@ -1070,6 +1157,11 @@ int main(int argc, char **argv) {
 
   for (size_t i = 0; i < units.size(); ++i) units[i].id = link ? std::to_string(i) : units[i].output;
 
+  if (opts.whole && !link) opts.whole = false;  // -c: there is no program yet
+  if (opts.whole) opts.stream = false;
+  // Inlining across files is the point: with 60, Lua gains almost nothing.
+  if (opts.whole && !opts.importSet) opts.importLimit = 300;
+
   // -mllvm options are process-wide in LLVM: accept them only when every file has the same ones.
   std::vector<std::string> llvmArgs{"clang-warp"};
   for (size_t i = 0; i < units[0].args.size(); ++i)
@@ -1099,6 +1191,24 @@ int main(int argc, char **argv) {
     Pool pool(opts.jobs);
     for (Unit &u : units) pool.addFrontEnd([&u, &clang, &pool] { runUnit(u, clang, pool); });
     pool.wait();
+    bool ok = true;
+    for (Unit &u : units) ok &= u.ok;
+    if (opts.whole && ok) {
+      bool closed = true;
+      for (StringRef a : link->getArguments()) {
+        if (a == "-shared" || a == "-export-dynamic" || a == "--export-dynamic" || a == "-E" || a == "-r" || a.starts_with("--dynamic-list")) closed = false;
+        // Another library may call a function of the program by its name.
+        if (a.starts_with("-l"))
+          closed &= is_contained({"c", "m", "gcc", "gcc_s", "gcc_eh", "stdc++", "pthread", "dl", "rt"}, a.drop_front(2));
+        bool ours = any_of(units, [&](const Unit &u) { return u.output == a; });
+        StringRef name = sys::path::filename(a);
+        if (!ours && !a.starts_with("-") && !name.starts_with("crt") && !name.starts_with("Scrt")
+            && (name.ends_with(".o") || name.ends_with(".a") || name.contains(".so")) && !name.starts_with("ld-linux"))
+          closed = false;
+      }
+      if (std::string why = runWhole(units, closed, pool); !why.empty())
+        return errs() << "clang-warp: error: --warp-whole: " << why << "\n", 1;
+    }
   }
   double compiled = since(start);
 
@@ -1172,6 +1282,7 @@ int main(int argc, char **argv) {
                      opts.jobs)
            << format("  front end %7.3f s   (thread time, all files)\n", stats.front)
            << format("  plan      %7.3f s\n  serialize %7.3f s\n", stats.plan, stats.write)
+           << format("  merge     %7.3f s   (one thread)\n", stats.merge)
            << format("  read      %7.3f s\n  optimize  %7.3f s\n  codegen   %7.3f s\n", stats.read, stats.opt,
                      stats.codegen)
            << format("  longest partition %.3f s, with %s\n", stats.longest, stats.longestName.c_str())
