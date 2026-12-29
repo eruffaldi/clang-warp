@@ -57,3 +57,33 @@ In each table every result must say `same` or `pass`, and every IR check `0 wron
 - [ ] **Make `--warp-stream` the default** where it helps: few, large C files. With the optimized LLVM it is 24% faster on
   SQLite and 3% slower on Lua, whose 33 files already compile in parallel.
 - [ ] **Link-time optimization of LLVM**, on top of the profile, to reduce the work further. Not written yet.
+
+## Backlog
+
+- [ ] **Read a common start of C++ files only once.** Not started; to be discussed again.
+
+  A header can mean something else after other headers or macros, so headers cannot be shared one by one. What can be
+  shared is the identical start of several files: same `#include` lines, same order, same macros and options. clang then
+  reaches the same state, for Boost as for the standard library, and no missing `#include` is hidden.
+
+  How much of the text to read is such a start (measured on the preprocessed text, macros included):
+
+  | Project | Files | Shared start |
+  |---|---|---|
+  | Ledger `112bdbc`, one common header first | 54 | 91% |
+  | i2pd `b8abc5a`, no common header | 93 | 21% |
+
+  Eight files of Ledger, clang 18 with a precompiled header, sums, 2 threads:
+
+  | | Front end | Whole compilation |
+  |---|---|---|
+  | Without | 28.8 s | 54.0 s |
+  | Shared start | 18.3 s | 42.3 s |
+  | Also with its template instances | 11.3 s | 34.8 s |
+
+  Making the shared part takes 2.4 to 3.3 s, once. The machine code is identical in all eight files with the shared start
+  alone; with the instances it differs in five. Find out why before using them.
+
+  It helps only projects with a common header first, and those can already precompile it with CMake, as Ledger does. What
+  clang-warp could add is to find the start by itself, with nothing to configure and nothing kept on disk.
+  See also [alternative/shared-headers.md](alternative/shared-headers.md), which shared standard headers only.
