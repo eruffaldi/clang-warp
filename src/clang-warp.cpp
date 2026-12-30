@@ -33,8 +33,15 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <semaphore.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 #include "clang/AST/Attr.h"
+#include "clang/Lex/PPCallbacks.h"
+#include "clang/Lex/PreprocessorOptions.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/CodeGenAction.h"
@@ -104,6 +111,7 @@ struct Config {
   bool pipelineSet = false;
   bool time = false, verify = false;
   bool stream = false, checkIr = false;
+  bool layers = false;  // C++ files that start alike share the reading of that start
   bool whole = false;  // all files of the command as one program
   bool frontCore = false, lateCopies = false;  // experiments
   uint64_t chunkWeight = 4000;  // the same for --warp-stream: smaller, so that the last chunk ends soon
@@ -161,7 +169,8 @@ class Pool {
       }
       ++running;
       l.unlock();
-      job();
+      if (around) around(job);
+      else job();
       l.lock();
       --running;
       if (!running && front.empty() && back.empty()) idle.notify_all();
@@ -169,6 +178,16 @@ class Pool {
   }
 
 public:
+  void (*around)(const std::function<void()> &) = nullptr;  // runs a job, if set
+  // Work outside the pool that will add jobs.
+  void hold() {
+    std::lock_guard<std::mutex> l(m);
+    ++running;
+  }
+  void release() {
+    std::lock_guard<std::mutex> l(m);
+    if (!--running && front.empty() && back.empty()) idle.notify_all();
+  }
   explicit Pool(unsigned n) {
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -789,6 +808,7 @@ bool runStream(Unit &u, const std::string &self, Pool &pool) {
   OptionDiagnostics diags(nullptr);
   if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, *diags, self.c_str())) return false;
   ci.createDiagnostics(printer(os, ci));
+  ci.setVerboseOutputStream(os);
   const clang::LangOptions &lo = ci.getLangOpts();
   if (lo.CPlusPlus || lo.ObjC || lo.OpenMP || lo.CUDA || lo.OpenCL || lo.Blocks) return refuse("not plain C");
   if (ci.getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo) return refuse("-g");
@@ -884,6 +904,9 @@ std::string checkStream(Unit &u, const std::string &self) {
   return wrong ? "IR check failed:" + bad : "";
 }
 
+void addPartitions(Unit &u, Pool &pool);
+bool afterFront(Unit &u, std::unique_ptr<Module> m, double front);
+
 void runUnit(Unit &u, const std::string &self, Pool &pool) {
   if (opts.stream && runStream(u, self, pool)) return;
   auto t0 = Clock::now();
@@ -894,6 +917,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   OptionDiagnostics diags(&os);
   if (!clang::CompilerInvocation::CreateFromArgs(ci.getInvocation(), u.args, *diags, self.c_str())) return;
   ci.createDiagnostics(printer(os, ci));
+  ci.setVerboseOutputStream(os);
   ci.getCodeGenOpts().DisableLLVMPasses = true;
   ci.getFrontendOpts().DisableFree = false;
   clang::EmitLLVMOnlyAction action(ctx.get());
@@ -901,8 +925,16 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   std::unique_ptr<Module> m = action.takeModule();
   if (!ok || !m) return;
   u.backend = backendOptions(ci);
-  double front = since(t0);
+  if (!afterFront(u, std::move(m), since(t0))) return;
+  addPartitions(u, pool);
+}
 
+void addPartitions(Unit &u, Pool &pool) {
+  for (unsigned k = 0; k < u.plan.nparts; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
+}
+
+// Cuts the module of a file into partitions, or compiles it here if it is small. True if there are partitions to compile.
+bool afterFront(Unit &u, std::unique_ptr<Module> m, double front) {
   if (opts.whole) {
     auto t = Clock::now();
     BitcodeWriter w(u.bitcode);
@@ -912,7 +944,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
     std::lock_guard<std::mutex> l(stats.m);
     stats.front += front, stats.write += since(t);
     u.ok = true;
-    return;
+    return false;
   }
 
   auto t1 = Clock::now();
@@ -933,7 +965,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   if (u.plan.single) {  // no split: keep going in this context
     if (!compileModule(*m, u.backend, u.objects[0], u.errors[0]) && u.errors[0].empty())
       u.errors[0] = "code generation failed";
-    return;
+    return false;
   }
   auto t2 = Clock::now();
   {
@@ -943,10 +975,11 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
     w.writeStrtab();
   }
   stats.add(stats.write, since(t2));
-  for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
+  return true;
 }
 
 #include "whole.h"
+#include "layers.h"
 
 // ---------------------------------------------------------------- linking
 
@@ -989,6 +1022,7 @@ const char *usage =
     "  --warp-front-core                   with --warp-stream: a fast core of its own for the front end (experiment)\n"
     "  --warp-late-copies                  with --warp-stream: other threads make the inlining copies (experiment)\n"
     "  --warp-whole                        optimize all files of the command as one program; -flto does it for C\n"
+    "  --warp-layers                       C++ files that start alike share the reading of it (experiment)\n"
     "  --warp-verify                       run the IR verifier on every partition\n"
     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
 
@@ -1035,6 +1069,7 @@ int main(int argc, char **argv) {
     else if (a == "--warp-front-core") opts.frontCore = true;
     else if (a == "--warp-late-copies") opts.lateCopies = true;
     else if (a == "--warp-whole") opts.whole = true;
+    else if (a == "--warp-layers") opts.layers = true;
     else if (a == "--warp-stream") opts.stream = true;
     else if (a == "--warp-check-ir") opts.stream = opts.checkIr = true;
     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
@@ -1143,9 +1178,29 @@ int main(int argc, char **argv) {
     if (big) big->largest = true;
   }
 
+  Layers layers(units);
+  if (opts.layers && !opts.stream) layers.start(clang, opts.jobs);
   {
     Pool pool(opts.jobs);
-    for (Unit &u : units) pool.addFrontEnd([&u, &clang, &pool] { runUnit(u, clang, pool); });
+    auto front = [&](unsigned i) { pool.addFrontEnd([&u = units[i], &clang, &pool] { runUnit(u, clang, pool); }); };
+    std::thread collector;
+    if (layers.count) {
+      pool.around = [](const std::function<void()> &job) {
+        Slot s;
+        job();
+      };
+      pool.hold();
+      collector = std::thread([&] {
+        layers.collect([&](unsigned i, bool ok) {
+          if (!ok) return front(i);
+          units[i].ok = true;
+          if (!opts.whole && !units[i].plan.single) addPartitions(units[i], pool);
+        });
+        pool.release();
+      });
+    }
+    for (unsigned i = 0; i < units.size(); ++i)
+      if (!layers.has(i)) front(i);
     OutsideNames outside;
     std::string notRead;
     if (opts.whole)
@@ -1155,6 +1210,7 @@ int main(int argc, char **argv) {
         });
       });
     pool.wait();
+    if (collector.joinable()) collector.join();
     bool ok = true;
     for (Unit &u : units) ok &= u.ok;
     if (opts.whole && ok) {
@@ -1239,6 +1295,8 @@ int main(int argc, char **argv) {
                      unsigned(units.size()), (unsigned long long)stats.insts, stats.parts, stats.promoted,
                      (unsigned long long)stats.imported, 100.0 * stats.imported / std::max<uint64_t>(stats.insts, 1),
                      opts.jobs)
+           << (layers.count ? "  layers: " + std::to_string(layers.count) + " files read in " + std::to_string(layers.trees)
+                                  + " trees, " + std::to_string(layers.again) + " again in the usual way\n" : std::string())
            << format("  front end %7.3f s   (thread time, all files)\n", stats.front)
            << format("  plan      %7.3f s\n  serialize %7.3f s\n", stats.plan, stats.write)
            << format("  merge     %7.3f s   (one thread)\n", stats.merge)
