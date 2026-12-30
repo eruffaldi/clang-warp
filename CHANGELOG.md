@@ -36,6 +36,12 @@ fails. `tests/whole.sh` checks 23 such cases.
 
 **Limits.** One command must make the executable, and the files are joined on one thread. Not measured on 22 threads yet.
 
+### Design: header layers for C++
+
+Files that start with the same headers could share the state of clang after them, like the layers of Docker, with a process
+that forks where files part. Measured with a prototype on four projects, not in clang-warp yet:
+[design/header-layers.md](design/header-layers.md).
+
 ### Also
 
 - `--warp-whole` does the same without `-flto`, also for C++ and with the `balanced` passes. An experiment.
