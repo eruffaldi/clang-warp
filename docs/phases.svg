@@ -1,0 +1,238 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 1736" width="820" height="1736" font-family="Helvetica, Arial, sans-serif" role="img"><title>The phases of clang and what each clang-warp mode changes</title>
+<rect width="820" height="1736" fill="#ffffff"/>
+<text x="30" y="42" font-size="23" font-weight="700" fill="#1f2933" text-anchor="start">What clang does, and where clang-warp saves time</text>
+<rect x="30" y="64" width="175" height="78" rx="8" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<text x="42" y="88" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">1. Front end</text>
+<text x="42" y="109" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">reads the headers,</text>
+<text x="42" y="128" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">parses, makes IR</text>
+<text x="32" y="170" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">--warp-layers</text>
+<text x="32" y="189" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">a common start of the</text>
+<text x="32" y="208" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">files is read once</text>
+<text x="32" y="236" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">--warp-stream</text>
+<text x="32" y="255" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">the next phases start</text>
+<text x="32" y="274" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">before it has finished</text>
+<rect x="225" y="64" width="175" height="78" rx="8" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="237" y="88" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">2. Optimize</text>
+<text x="237" y="109" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">improves the IR,</text>
+<text x="237" y="128" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">function by function</text>
+<path d="M208 103 h11 m-6 -5 l6 5 l-6 5" fill="none" stroke="#5b6673" stroke-width="2"/>
+<text x="227" y="170" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">partitions</text>
+<text x="227" y="189" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">the IR is cut, all</text>
+<text x="227" y="208" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">threads work on it</text>
+<text x="227" y="236" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">balanced, fast</text>
+<text x="227" y="255" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">fewer passes</text>
+<text x="227" y="283" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">-flto</text>
+<text x="227" y="302" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">sees all C files</text>
+<text x="227" y="321" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">as one program</text>
+<rect x="420" y="64" width="175" height="78" rx="8" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="432" y="88" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">3. Generate code</text>
+<text x="432" y="109" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">turns the IR into</text>
+<text x="432" y="128" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">machine code</text>
+<path d="M403 103 h11 m-6 -5 l6 5 l-6 5" fill="none" stroke="#5b6673" stroke-width="2"/>
+<text x="422" y="170" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">partitions</text>
+<text x="422" y="189" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">each goes from the</text>
+<text x="422" y="208" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">optimizer to code on</text>
+<text x="422" y="227" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">one thread</text>
+<rect x="615" y="64" width="175" height="78" rx="8" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<text x="627" y="88" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">4. Link</text>
+<text x="627" y="109" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">makes the program</text>
+<path d="M598 103 h11 m-6 -5 l6 5 l-6 5" fill="none" stroke="#5b6673" stroke-width="2"/>
+<text x="617" y="170" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">in memory</text>
+<text x="617" y="189" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">the linker is part of</text>
+<text x="617" y="208" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">the same process</text>
+<rect x="30" y="350" width="760" height="34" rx="8" fill="#e8ecf1" stroke="#ffffff" stroke-width="1.5"/>
+<text x="410" y="372" font-size="15" font-weight="600" fill="#1f2933" text-anchor="middle">LLVM optimized with a profile: all phases are faster, with the same code as a result</text>
+<text x="30" y="428" font-size="20" font-weight="700" fill="#1f2933" text-anchor="start">The same work over time</text>
+<rect x="30" y="441" width="16" height="16" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<text x="52" y="454" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">common headers</text>
+<rect x="198" y="441" width="16" height="16" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<text x="220" y="454" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">front end</text>
+<rect x="320" y="441" width="16" height="16" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="342" y="454" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">optimize</text>
+<rect x="438" y="441" width="16" height="16" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="460" y="454" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">generate code</text>
+<rect x="592" y="441" width="16" height="16" rx="3" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<text x="614" y="454" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">plan, join, link</text>
+<path d="M30 476 h26" stroke="#c0392b" stroke-width="6"/>
+<text x="64" y="481" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">one thread works, the others wait</text>
+<path d="M330 476 h26" stroke="#0f8b8d" stroke-width="6"/>
+<text x="364" y="481" font-size="15" font-weight="400" fill="#1f2933" text-anchor="start">several threads work: here more cores help</text>
+<text x="30" y="507" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">Each line is a thread. The bars show the idea, they are not to scale; the times are measured.</text>
+<path d="M30 529 H790" stroke="#d5dbe2"/>
+<text x="30" y="556" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">clang -O3</text>
+<text x="30" y="576" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">One huge C file (SQLite): one phase after the other, one thread</text>
+<path d="M30 589 H564" stroke="#c0392b" stroke-width="6"/>
+<rect x="30" y="596" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="596" width="70" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="100" y="596" width="160" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="260" y="596" width="285" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="545" y="596" width="20" height="22" rx="3" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<text x="590" y="603.0" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">16.4 s</text>
+<text x="590" y="621.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">one thread is used</text>
+<path d="M30 644 H790" stroke="#d5dbe2"/>
+<text x="30" y="671" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">clang-warp, default</text>
+<text x="30" y="691" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">The same file: after the front end, partitions on all threads</text>
+<path d="M30 704 H111" stroke="#c0392b" stroke-width="6"/>
+<path d="M112 704 H191" stroke="#0f8b8d" stroke-width="6"/>
+<path d="M192 704 H211" stroke="#c0392b" stroke-width="6"/>
+<rect x="30" y="711" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="711" width="70" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="100" y="711" width="12" height="22" rx="3" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="112" y="711" width="26" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="138" y="711" width="52" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="196" y="711" width="16" height="22" rx="3" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="737" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="112" y="737" width="30" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="142" y="737" width="54" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="763" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="112" y="763" width="24" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="136" y="763" width="48" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="789" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="112" y="789" width="28" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="140" y="789" width="52" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="590" y="757.0" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">1.36 s</text>
+<text x="590" y="775.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">22 threads,</text>
+<text x="590" y="793.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">four are drawn</text>
+<path d="M30 837 H790" stroke="#d5dbe2"/>
+<text x="30" y="864" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">--warp-stream</text>
+<text x="30" y="884" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">The same file: functions go on to the other threads while the front end reads</text>
+<path d="M30 897 H49" stroke="#c0392b" stroke-width="6"/>
+<path d="M50 897 H159" stroke="#0f8b8d" stroke-width="6"/>
+<path d="M160 897 H179" stroke="#c0392b" stroke-width="6"/>
+<rect x="30" y="904" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="904" width="80" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="110" y="904" width="20" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="130" y="904" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="164" y="904" width="16" height="22" rx="3" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="930" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="50" y="930" width="20" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="70" y="930" width="36" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="108" y="930" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="126" y="930" width="34" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="956" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="68" y="956" width="20" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="88" y="956" width="36" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="126" y="956" width="12" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="138" y="956" width="24" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="982" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="88" y="982" width="20" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="108" y="982" width="46" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="590" y="950.0" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">1.04 s</text>
+<text x="590" y="968.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">22 threads; the program</text>
+<text x="590" y="986.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">is 5 to 8.5% slower</text>
+<path d="M30 1030 H790" stroke="#d5dbe2"/>
+<text x="30" y="1057" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">-flto</text>
+<text x="30" y="1077" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">Many C files (Lua): joined in memory, then cut again and optimized as one</text>
+<path d="M30 1090 H79" stroke="#0f8b8d" stroke-width="6"/>
+<path d="M80 1090 H111" stroke="#c0392b" stroke-width="6"/>
+<path d="M112 1090 H213" stroke="#0f8b8d" stroke-width="6"/>
+<path d="M214 1090 H237" stroke="#c0392b" stroke-width="6"/>
+<rect x="30" y="1097" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1097" width="26" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="58" y="1097" width="22" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="86" y="1097" width="26" height="22" rx="3" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="112" y="1097" width="50" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="162" y="1097" width="52" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="222" y="1097" width="16" height="22" rx="3" fill="#9aa3ad" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1123" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1123" width="32" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="64" y="1123" width="20" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="112" y="1123" width="54" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="166" y="1123" width="54" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="590" y="1117.0" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">4.0 s</text>
+<text x="590" y="1135.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">2 threads; clang with</text>
+<text x="590" y="1153.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">-flto takes 7.4 s</text>
+<path d="M30 1171 H790" stroke="#d5dbe2"/>
+<text x="30" y="1198" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">C++ without --warp-layers</text>
+<text x="30" y="1218" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">Many files with a common first header (Ledger): each one reads it again</text>
+<path d="M30 1231 H493" stroke="#0f8b8d" stroke-width="6"/>
+<rect x="30" y="1238" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1238" width="90" height="22" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="120" y="1238" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="136" y="1238" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="154" y="1238" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="186" y="1238" width="90" height="22" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="276" y="1238" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="292" y="1238" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="310" y="1238" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="342" y="1238" width="90" height="22" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="432" y="1238" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="448" y="1238" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="466" y="1238" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1264" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1264" width="90" height="22" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="120" y="1264" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="136" y="1264" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="154" y="1264" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="186" y="1264" width="90" height="22" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="276" y="1264" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="292" y="1264" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="310" y="1264" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="342" y="1264" width="90" height="22" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="432" y="1264" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="448" y="1264" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="466" y="1264" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="590" y="1258.0" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">143 s</text>
+<text x="590" y="1276.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">2 threads</text>
+<path d="M30 1312 H790" stroke="#d5dbe2"/>
+<text x="30" y="1339" font-size="17" font-weight="700" fill="#1f2933" text-anchor="start">C++ with --warp-layers</text>
+<text x="30" y="1359" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">The header is read once; then the process forks, and each file goes on from there</text>
+<path d="M30 1372 H123" stroke="#c0392b" stroke-width="6"/>
+<path d="M124 1372 H317" stroke="#0f8b8d" stroke-width="6"/>
+<rect x="30" y="1379" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1379" width="90" height="22" rx="3" fill="#1d4f91" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="124" y="1379" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="140" y="1379" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="158" y="1379" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="190" y="1379" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="206" y="1379" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="224" y="1379" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="256" y="1379" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="272" y="1379" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="290" y="1379" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="30" y="1405" width="540" height="22" rx="3" fill="#f3f5f8" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="124" y="1405" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="140" y="1405" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="158" y="1405" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="190" y="1405" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="206" y="1405" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="224" y="1405" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="256" y="1405" width="16" height="22" rx="3" fill="#5b9bd5" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="272" y="1405" width="18" height="22" rx="3" fill="#f2b05e" stroke="#ffffff" stroke-width="1.5"/>
+<rect x="290" y="1405" width="28" height="22" rx="3" fill="#6fb98f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="590" y="1399.0" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">93 s</text>
+<text x="590" y="1417.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">2 threads; the same</text>
+<text x="590" y="1435.0" font-size="14" font-weight="400" fill="#5b6673" text-anchor="start">objects, byte for byte</text>
+<path d="M124 1379 v48" stroke="#1d4f91" stroke-width="3"/>
+<text x="134" y="1447" font-size="14" font-weight="700" fill="#1d4f91" text-anchor="end">fork</text>
+<path d="M30 1475 H790" stroke="#d5dbe2"/>
+<text x="30" y="1511" font-size="20" font-weight="700" fill="#1f2933" text-anchor="start">How much more threads help</text>
+<text x="30" y="1534" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">SQLite on 22 hardware threads, before LLVM was optimized with a profile. After 8 threads the gain ends:</text>
+<text x="30" y="1554" font-size="15" font-weight="400" fill="#5b6673" text-anchor="start">the red parts do not get shorter, and each core slows down when all are busy.</text>
+<text x="30" y="1588" font-size="16" font-weight="700" fill="#1f2933" text-anchor="start">clang-warp, default</text>
+<text x="110" y="1618" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">1 thread</text>
+<rect x="118" y="1602" width="214.76" height="22" rx="3" fill="#c0392b" stroke="#ffffff" stroke-width="1.5"/>
+<text x="338.76" y="1618" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">7.67 s</text>
+<text x="110" y="1646" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">4 threads</text>
+<rect x="118" y="1630" width="77.56" height="22" rx="3" fill="#0f8b8d" stroke="#ffffff" stroke-width="1.5"/>
+<text x="201.56" y="1646" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">2.77 s</text>
+<text x="110" y="1674" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">8 threads</text>
+<rect x="118" y="1658" width="59.64" height="22" rx="3" fill="#0f8b8d" stroke="#ffffff" stroke-width="1.5"/>
+<text x="183.64" y="1674" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">2.13 s</text>
+<text x="110" y="1702" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">22 threads</text>
+<rect x="118" y="1686" width="54.879999999999995" height="22" rx="3" fill="#0f8b8d" stroke="#ffffff" stroke-width="1.5"/>
+<text x="178.88" y="1702" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">1.96 s</text>
+<text x="425" y="1588" font-size="16" font-weight="700" fill="#1f2933" text-anchor="start">--warp-stream</text>
+<text x="505" y="1618" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">1 thread</text>
+<rect x="513" y="1602" width="204.96" height="22" rx="3" fill="#c0392b" stroke="#ffffff" stroke-width="1.5"/>
+<text x="723.96" y="1618" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">7.32 s</text>
+<text x="505" y="1646" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">4 threads</text>
+<rect x="513" y="1630" width="57.39999999999999" height="22" rx="3" fill="#0f8b8d" stroke="#ffffff" stroke-width="1.5"/>
+<text x="576.4" y="1646" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">2.05 s</text>
+<text x="505" y="1674" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">8 threads</text>
+<rect x="513" y="1658" width="37.800000000000004" height="22" rx="3" fill="#0f8b8d" stroke="#ffffff" stroke-width="1.5"/>
+<text x="556.8" y="1674" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">1.35 s</text>
+<text x="505" y="1702" font-size="14" font-weight="400" fill="#1f2933" text-anchor="end">22 threads</text>
+<rect x="513" y="1686" width="46.76" height="22" rx="3" fill="#0f8b8d" stroke="#ffffff" stroke-width="1.5"/>
+<text x="565.76" y="1702" font-size="15" font-weight="700" fill="#1f2933" text-anchor="start">1.67 s</text>
+</svg>

@@ -52,6 +52,10 @@ Options are clang's; `clang-warp++` links the C++ library. `CC=clang-warp CXX=cl
    functions and imports, then inlines, optimizes and generates code. Inlining is therefore parallel too.
 4. lld links from memory.
 
+The phases of clang, which of them each mode changes, and where more cores help:
+
+![The four phases of clang, what each clang-warp mode changes in them, and the time with 1 to 22 threads](docs/phases.svg)
+
 ## Streaming
 
 With many threads, one large file waits for clang to parse it. With `--warp-stream`, clang still parses it once and on
