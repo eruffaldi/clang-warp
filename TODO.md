@@ -64,8 +64,16 @@ In each table every result must say `same` or `pass`, and every IR check `0 wron
   SQLite and 3% slower on Lua, whose 33 files already compile in parallel.
 - [ ] **Link-time optimization of LLVM**, on top of the profile, to reduce the work further. Not written yet.
 
+- [ ] **`--warp-layers` on 22 threads.** Not measured. The common start is read by one thread while the others wait, so the
+  gain may be smaller. Any C++ project whose files all start with the same header will do; run each line three times:
+
+  ```sh
+  time clang-warp++ -O3 <options> -c src/*.cc
+  time clang-warp++ --warp-layers -O3 <options> -c src/*.cc
+  ```
+
 ## Backlog
 
-- [ ] **Read common C++ headers once, as layers.** Designed and evaluated: [design/header-layers.md](design/header-layers.md).
-  Front ends take 40% less time in Ledger, which has a common header, and 6 to 20% less in projects that do not, if standard
-  headers may be read first. To decide: whether to build steps 1 and 2.
+- [ ] **Header layers for C++, next step.** `--warp-layers` shares starts that are already equal: a third less time in Ledger,
+  nothing clear without a common header. To decide: whether to read standard headers first, step 3 of
+  [design/header-layers.md](design/header-layers.md). The prototype saves 6 to 20% of front-end time there.

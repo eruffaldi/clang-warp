@@ -38,6 +38,7 @@ Options are clang's; `clang-warp++` links the C++ library. `CC=clang-warp CXX=cl
 | `--warp-late-copies` | with `--warp-stream`: other threads make the inlining copies (experiment) |
 | `-flto`, `-flto=thin` | optimize all C files of the command as one program, see below |
 | `--warp-whole` | the same without `-flto`: also for C++, and with the `balanced` passes (experiment) |
+| `--warp-layers` | C++ files of one command that start with the same lines share the reading of them (experiment) |
 | `--warp-time` | time of each phase |
 | `--warp-verify` | check the IR of every partition |
 

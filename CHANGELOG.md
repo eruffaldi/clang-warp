@@ -8,6 +8,31 @@ What changed and why, newest first. There are no numbered versions yet, so entri
 
 ## 2026-12-30
 
+### `--warp-layers`: read a common C++ start once
+
+```sh
+clang-warp++ --warp-layers -O3 -c src/*.cc
+```
+
+**Before**, each C++ file read all its headers again. **Now**, with this option, files that start with the same lines are
+read together by one process. Where they part, the process forks, and each child goes on with the state of clang that is
+already in memory. The design is in [design/header-layers.md](design/header-layers.md).
+
+| 2 threads, `-O3`, optimized LLVM | Files read together | Whole build |
+|---|---|---|
+| Ledger, 52 files with a common header and Boost | 50 | 30 to 35% faster, three runs (last one 143 to 93 s; stock clang, two at a time: 195 s) |
+| i2pd, 54 files without a common header | 36 | no clear change: 0, -8 and +7% |
+| i2pd, 39 more | 29 | -7%, one run |
+| fmt tests, 24 files | 4 | no change |
+
+**Same output.** All 169 object files are the usual ones, byte for byte. If a process fails or is killed, its files are
+compiled in the usual way. `tests/layers.sh` checks this, and that messages do not change, on LLVM 18 and 23.
+
+**Off by default** because it helps only one command with several C++ files, equal options and a common start. It does not
+help `make`, which gives each file a command of its own. Files with `-g` or `-MD` are compiled as before.
+
+Also, "1 warning generated." now follows the messages of its file, as with clang.
+
 ### `-flto` optimizes all C files of a command as one program
 
 ```sh
@@ -39,7 +64,7 @@ fails. `tests/whole.sh` checks 23 such cases.
 ### Design: header layers for C++
 
 Files that start with the same headers could share the state of clang after them, like the layers of Docker, with a process
-that forks where files part. Measured with a prototype on four projects, not in clang-warp yet:
+that forks where files part. Measured with a prototype on four projects:
 [design/header-layers.md](design/header-layers.md).
 
 ### Also

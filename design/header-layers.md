@@ -1,7 +1,8 @@
 # Header layers: reading common C++ headers once
 
-Status: **design and evaluation**, December 2026. Nothing in clang-warp uses it. The prototype that measured it is in
-[`header-layers/`](header-layers).
+Status: **steps 1 and 2 are in clang-warp** as `--warp-layers`, off by default (`src/layers.h`). Whole builds are measured in
+[test_history.md](../test_history.md). Step 3, standard headers first, is not built. The prototype behind the
+results below is in [`header-layers/`](header-layers).
 
 ## The idea
 
@@ -104,7 +105,7 @@ None is missing or added. Names that contain the file name (`_GLOBAL__sub_I_...`
 | 3 | Standard headers first, behind an option, with the rules above. Needs a quick scan of includes (clang has one). |
 | 4 | Perhaps: make pending template instances in a layer before it forks. With a precompiled header this took Ledger's front end from 18 to 11 s, but the code differed in 5 files of 8. |
 
-## Proposal
+## The proposal, before steps 1 and 2 were built
 
 Do steps 1 and 2, and measure Ledger from start to end. It is worth it for projects with a common header, also when they are
 generated. Decide on step 3 after that: it gains 6 to 20%, for rules that are harder to check. Header layers do not help C,

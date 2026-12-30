@@ -107,6 +107,33 @@ against clang `-O3`; the times of the programs were too noisy to use.
 `tests/whole.sh` has 23 cases of names used from outside (own `malloc`, callbacks from libraries, assembly, linker sets,
 `dlsym`, weak symbols) and of errors; all behave as with clang, on LLVM 18 and 23. Lua's suite passes.
 
+## Header layers for C++, 2 threads
+
+`--warp-layers` against the same command without it: `clang-warp++ -O3 -w -c` with all files, `balanced`. Time of the whole
+command; runs with and without the option alternate. The machine is noisy: several points between equal runs.
+
+| | LLVM | Without | With | |
+|---|---|---|---|---|
+| Ledger, 52 files | 18 | 204.8 s | 148.9 s | -27% |
+| | 18 | 190.0 s | 123.8 s | -35% |
+| | 18, profile | 143.6 s | 98.4 s | -31% |
+| | 18, profile | 161.7 s | 112.5 s | -30% |
+| | 18, profile | 143.3 s | 92.5 s | -35% |
+| i2pd, 54 files | 18 | 195.8 s | 178.8 s | -9% |
+| | 18, profile | 140.0 s | 140.1 s | 0% |
+| | 18, profile | 132.8 s | 122.5 s | -8% |
+| | 18, profile | 124.7 s | 133.0 s | +7% |
+| i2pd, the other 39 | 18 | 121.6 s | 103.4 s | -15% |
+| | 18, profile | 100.4 s | 93.6 s | -7% |
+| fmt tests, 24 files | 18 | 65.5 s | 70.6 s | +8% |
+| | 18 | 74.0 s | 74.2 s | 0% |
+
+- Ledger with clang 18.1.3 itself, two files at a time: 195.0 s, one run.
+- All 169 objects are equal, byte for byte, in every run. LLVM `Transforms/Scalar` was started twice and not finished.
+- Ledger's front ends: 212 to 117 s in the last run. Memory in use at the peak: 0.5 to 0.9 GB without, 0.9 to 1.3 GB with; i2pd 1.2
+  to 1.3 GB without, 1.3 to 1.8 GB with. A first version kept finished processes alive and needed 3.6 GB.
+- Decision: keep it, off by default. It pays with a common header and does nothing measurable otherwise.
+
 ## Front-end options, 2 threads
 
 SQLite with `--warp-stream`, mean and standard deviation of 8 builds. Not measured on the reference machine yet.
