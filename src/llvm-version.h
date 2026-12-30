@@ -74,3 +74,9 @@ inline std::string moduleAsm(const Module &m) {
   return text;
 #endif
 }
+
+#if LLVM_VERSION_MAJOR == 18
+inline void ignoreDiagnostic(const DiagnosticInfo &, void *) {}
+#else
+inline void ignoreDiagnostic(const DiagnosticInfo *, void *) {}
+#endif

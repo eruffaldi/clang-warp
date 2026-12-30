@@ -84,6 +84,8 @@ compiler() {  # its command
     clang) echo "clang-18 -fuse-ld=lld" ;;
     clang-23) echo "/usr/local/lib/llvm-23/bin/clang -fuse-ld=lld" ;;  # only in the image on LLVM 23
     warp-stream) echo "clang-warp -j $JOBS --warp-stream" ;;
+    warp-lto) echo "clang-warp -j $JOBS -flto" ;;
+    clang-lto) echo "clang-18 -fuse-ld=lld -flto=thin" ;;
     stream-core) echo "clang-warp -j $JOBS --warp-stream --warp-front-core" ;;
     stream-late) echo "clang-warp -j $JOBS --warp-stream --warp-late-copies" ;;
     stream-all) echo "clang-warp -j $JOBS --warp-stream --warp-front-core --warp-late-copies" ;;

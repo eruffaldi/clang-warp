@@ -36,7 +36,8 @@ Options are clang's; `clang-warp++` links the C++ library. `CC=clang-warp CXX=cl
 | `--warp-check-ir` | the same, and compare all its IR with that of the whole file |
 | `--warp-front-core` | with `--warp-stream`: a fast core of its own for the front end (experiment) |
 | `--warp-late-copies` | with `--warp-stream`: other threads make the inlining copies (experiment) |
-| `--warp-whole` | optimize all files of the command as one program, when it makes an executable (experiment) |
+| `-flto`, `-flto=thin` | optimize all C files of the command as one program, see below |
+| `--warp-whole` | the same without `-flto`: also for C++, and with the `balanced` passes (experiment) |
 | `--warp-time` | time of each phase |
 | `--warp-verify` | check the IR of every partition |
 
@@ -66,6 +67,19 @@ SQLite on 2 threads takes about 10% less than in the usual way. `speedtest1` run
 `-O3`, against 6.6% in the usual way. On a 22-thread
 laptop it was 9% slower in one benchmark and 15 to 23% faster in two others, and 24% faster with the optimized LLVM below.
 A different scheme that parses in parallel is described in [alternative/](alternative/frontend-parallel.md).
+
+## Whole program
+
+`clang-warp -O3 -flto *.c -o app` joins the IR of all files in memory, makes local every name that nothing outside can see,
+drops what nobody uses, and cuts the result into partitions. It uses clang's own passes (`full`) unless `--warp-pipeline` says
+otherwise. On 2 threads it takes 40 to 70% less time than clang `-flto`, and the programs run about the same number of
+instructions.
+
+- It is worth it for programs that call small functions across files all the time: Lua gains 11%. zlib, lz4, zstd, QuickJS
+  and SQLite gain 0 to 2%, with clang's own LTO too. So it is not on by default.
+- The names that must stay come from the symbol tables of the libraries and objects on the link line, from assembly, and from
+  custom sections. `-rdynamic` keeps all of them.
+- C++, `-g`, `-O0`, `-c`, `-shared` and unusual linker options go to the stock clang, and so does everything whose link fails.
 
 ## An optimized LLVM
 

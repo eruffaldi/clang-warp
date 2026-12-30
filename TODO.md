@@ -54,7 +54,12 @@ In each table every result must say `same` or `pass`, and every IR check `0 wron
 ## Then
 
 - [ ] Write the new times in the README; if R7 confirms the gain, make LLVM 23 the default.
-- [ ] **`--warp-whole`**: measure it on 22 threads and on more programs; try the profile, C++ and `-g` with it.
+- [ ] **`-flto`**: measure it on 22 threads, where joining the files on one thread may count more. Then C++ and `-g`.
+
+  ```sh
+  docker run --rm -e COMPILERS="clang clang-lto warp-full warp-lto ftlc" clang-warp-pgo
+  ```
+
 - [ ] **Make `--warp-stream` the default** where it helps: few, large C files. With the optimized LLVM it is 24% faster on
   SQLite and 3% slower on Lua, whose 33 files already compile in parallel.
 - [ ] **Link-time optimization of LLVM**, on top of the profile, to reduce the work further. Not written yet.

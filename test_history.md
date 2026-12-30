@@ -33,6 +33,7 @@ file, `-O3 -march=haswell`, unless noted. December 2026.
 | LLVM optimized with a profile? | R4: 1.92 to 1.04 s with `--warp-stream`; same object code | yes, `Dockerfile.pgo` |
 | Move from LLVM 18.1.3 to 23.1.8? | 2 threads: SQLite builds 10 to 13% faster | to confirm on 22 threads |
 | Cut C++ files that include `<iostream>`? | 2 threads: `format-test.cc` of fmt, 9.1 to 6.7 s | yes: see below |
+| Join all C files of a command by default? | 6 programs: only Lua gains | no: `-flto` turns it on |
 | Cache compiled partitions for rebuilds? | not measured | no: the use here is building from scratch |
 | Leave out the lifetime markers of local variables? | [alternative/no-lifetimes.md](alternative/no-lifetimes.md) | not adopted |
 
@@ -84,21 +85,27 @@ on 22 threads yet.
 
 ## The whole program as one, 2 threads
 
-`--warp-whole` joins the IR of all files in memory, makes local what no library can see, drops what nobody uses, and cuts the
-result into partitions. Functions of up to 300 IR instructions are copied for inlining, not 60: with 60, Lua gained almost
-nothing. Lua 5.4, 33 files in one command, `-O3`, optimized LLVM 18, mean of 8 builds and 15 runs, against clang `-O3`:
+Can it be on by default for C? Six programs, `-O3 -march=haswell`, optimized LLVM 18. Instructions run by a small workload,
+against clang `-O3`; the times of the programs were too noisy to use.
 
-| | Build | Program, time | Instructions |
-|---|---|---|---|
-| clang | 3.82 s | | |
-| clang ThinLTO | 4.66 s | -8.2% | -10.3% |
-| `balanced` | 1.20 s | +5.8% | +6.8% |
-| `balanced`, whole | 1.82 s | -1.3% | -1.4% |
-| `full`, whole | 3.12 s | -8.4% | -11.0% |
-| FTLC | 0.23 s | -8.3% | -8.5% |
+| | Files, largest | clang | clang ThinLTO | clang LTO | clang-warp `-flto` | the same, `balanced` |
+|---|---|---|---|---|---|---|
+| Lua | 33, 8% | 4.6 s | 5.8 s, -10.3% | 7.4 s, -14.2% | 4.0 s, -11.4% | 2.2 s, -1.4% |
+| zlib | 16, 24% | 1.9 s | 1.6 s, 0% | 2.1 s, +2.6% | 0.6 s, -0.1% | 0.4 s, +18.3% |
+| lz4 | 12, 21% | 4.6 s | 3.7 s, +1.8% | 5.1 s, +0.5% | 3.1 s, 0% | 1.9 s, +30.3% |
+| zstd | 40, 18% | 18.4 s | 15.7 s, -1.1% | 22.8 s, +0.2% | 8.2 s, 0% | 5.7 s, +25.1% |
+| QuickJS 2026-06-04 | 8, 82% | 18.7 s | 21.2 s, +1.4% | 24.1 s, +2.7% | 9.8 s, -2.4% | 5.8 s, +3.8% |
+| SQLite and `speedtest1` | 2, 99% | 21.9 s | 26.9 s, -0.6% | 28.9 s, -0.7% | 11.6 s, -1.5% | 6.5 s, +5.0% |
 
-Clang's own LTO, measured earlier: 5.87 s, -12.1%, -14.1%. "Program" is a small benchmark of recursion and sorting. Lua's
-suite passes in both modes, fmt's `format-test` in `balanced`; `tests/units.sh` compares the rules of translation units.
+- **No.** Only Lua gains, and clang's own LTO gains nothing on the others either: they have few hot calls between files.
+  Against `balanced` without it, the build of the larger ones takes 13 to 40% longer.
+- **So `-flto` turns it on.** Who writes it asks for just this, and until now clang-warp left it to the stock clang.
+- With `balanced`, functions of up to 300 IR instructions are copied for inlining instead of 60. Copying more only between
+  different files kept half of Lua's gain and helped nobody else.
+- `balanced` costs zlib, lz4 and zstd 18 to 30% more instructions, with or without `-flto`: they have loops to vectorize.
+
+`tests/whole.sh` has 23 cases of names used from outside (own `malloc`, callbacks from libraries, assembly, linker sets,
+`dlsym`, weak symbols) and of errors; all behave as with clang, on LLVM 18 and 23. Lua's suite passes.
 
 ## Front-end options, 2 threads
 

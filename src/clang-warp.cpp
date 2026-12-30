@@ -64,6 +64,8 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Linker/IRMover.h"
 #include "llvm/Linker/Linker.h"
+#include "llvm/Object/Archive.h"
+#include "llvm/Object/ELFObjectFile.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
@@ -99,6 +101,7 @@ enum class Pipeline { Fast, Balanced, Full };
 struct Config {
   unsigned jobs = 0;
   Pipeline pipeline = Pipeline::Balanced;
+  bool pipelineSet = false;
   bool time = false, verify = false;
   bool stream = false, checkIr = false;
   bool whole = false;  // all files of the command as one program
@@ -943,72 +946,7 @@ void runUnit(Unit &u, const std::string &self, Pool &pool) {
   for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
 }
 
-// ---------------------------------------------------------------- the whole program as one module
-
-// Joins the modules of all files in units[0], then cuts the result as it would a single file. When nothing else can see
-// the program's symbols ("closed"), they become local, and what nobody uses disappears.
-// Returns why it was not possible, or nothing.
-std::string runWhole(std::deque<Unit> &units, bool closed, Pool &pool) {
-  auto t = Clock::now();
-  Unit &u = units[0];
-  for (Unit &x : units) {
-    const BackendOptions &a = u.backend, &b = x.backend;
-    if (a.triple != b.triple || a.cpu != b.cpu || a.features != b.features || a.opt != b.opt || a.size != b.size
-        || a.reloc != b.reloc || a.code != b.code || a.simplifyLibCalls != b.simplifyLibCalls)
-      return "the files have different options";
-  }
-  LLVMContext ctx;
-  ctx.setDiscardValueNames(true);
-  auto all = std::make_unique<Module>("whole", ctx);
-  Linker linker(*all);
-  for (size_t i = 0; i < units.size(); ++i) {
-    auto m = parseBitcodeFile(MemoryBufferRef(StringRef(units[i].bitcode.data(), units[i].bitcode.size()), "file"), ctx);
-    if (!m) return toString(m.takeError());
-    if (!i) {
-      all->setDataLayout((*m)->getDataLayout());
-      all->setTargetTriple((*m)->getTargetTriple());
-    }
-    if (linker.linkInModule(std::move(*m))) return "the files cannot be joined";
-    units[i].bitcode = SmallVector<char, 0>();
-  }
-  if (closed) {
-    // A library may call the program's own malloc or memcpy, so names that LLVM knows from libraries stay visible.
-    TargetLibraryInfoImpl known{Triple(u.backend.triple)};
-    internalizeModule(*all, [&](const GlobalValue &g) {
-      LibFunc f;
-      return g.getName() == "main" || known.getLibFunc(g.getName(), f);
-    });
-  }
-  {
-    PassBuilder pb;
-    LoopAnalysisManager lam;
-    FunctionAnalysisManager fam;
-    CGSCCAnalysisManager cgam;
-    ModuleAnalysisManager mam;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    GlobalDCEPass().run(*all, mam);
-  }
-  u.plan = Planner(*all).run("whole");
-  unsigned n = u.plan.nparts;
-  if (u.plan.weight.empty()) u.plan.weight.assign(n, 1), u.plan.largest.assign(n, "");  // too small to cut
-  u.objects.resize(n);
-  u.errors.resize(n);
-  stats.parts += n;
-  {
-    BitcodeWriter w(u.bitcode);
-    w.writeModule(*all, /*ShouldPreserveUseListOrder=*/false);
-    w.writeSymtab();
-    w.writeStrtab();
-  }
-  stats.merge = since(t);
-  for (unsigned k = 0; k < n; ++k) pool.addPartition(u.plan.weight[k], [&u, k] { runPartition(u, k); });
-  pool.wait();
-  return "";
-}
+#include "whole.h"
 
 // ---------------------------------------------------------------- linking
 
@@ -1023,8 +961,8 @@ int memoryFile(ArrayRef<char> data) {
 }
 std::string fdPath(int fd) { return "/proc/self/fd/" + std::to_string(fd); }
 
-bool linkInProcess(ArrayRef<const char *> args) {
-  lld::Result r = lld::lldMain(args, outs(), errs(), {{lld::Gnu, &lld::elf::link}});
+bool linkInProcess(ArrayRef<const char *> args, raw_ostream &messages = errs()) {
+  lld::Result r = lld::lldMain(args, outs(), messages, {{lld::Gnu, &lld::elf::link}});
   return r.retCode == 0;
 }
 
@@ -1050,7 +988,7 @@ const char *usage =
     "  --warp-check-ir                     the same, and compare all IR with that of the whole file\n"
     "  --warp-front-core                   with --warp-stream: a fast core of its own for the front end (experiment)\n"
     "  --warp-late-copies                  with --warp-stream: other threads make the inlining copies (experiment)\n"
-    "  --warp-whole                        optimize all files of the command as one program (experiment)\n"
+    "  --warp-whole                        optimize all files of the command as one program; -flto does it for C\n"
     "  --warp-verify                       run the IR verifier on every partition\n"
     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
 
@@ -1102,6 +1040,7 @@ int main(int argc, char **argv) {
     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
     else if (a.consume_front("--warp-import=")) number(a, opts.importLimit), opts.importSet = true;
     else if (a.consume_front("--warp-pipeline=")) {
+      opts.pipelineSet = true;
       if (a == "fast") opts.pipeline = Pipeline::Fast;
       else if (a == "balanced") opts.pipeline = Pipeline::Balanced;
       else if (a == "full") opts.pipeline = Pipeline::Full;
@@ -1116,7 +1055,16 @@ int main(int argc, char **argv) {
   // The stock driver plans the work: cc1 jobs and the link line.
   std::vector<const char *> args{clang.c_str()};
   if (isCxx) args.push_back("--driver-mode=g++");
-  args.insert(args.end(), user.begin(), user.end());
+  // -flto asks for what --warp-whole does. The other cases of -flto go to the stock clang, with the same arguments.
+  bool asked = opts.whole, lto = false;
+  for (StringRef a : user) {
+    if (a == "-flto" || a.starts_with("-flto=")) lto = true;
+    if (a == "-fno-lto") lto = false;
+  }
+  if (lto) opts.whole = true;
+  if (lto && !opts.pipelineSet) opts.pipeline = Pipeline::Full;  // it is asked for the program's speed
+  for (const char *a : user)
+    if (!lto || !StringRef(a).starts_with("-flto")) args.push_back(a);
   args.push_back("-fuse-ld=lld");
   args.push_back("-Qunused-arguments");
   OptionDiagnostics options(&errs(), errs().has_colors());
@@ -1157,7 +1105,15 @@ int main(int argc, char **argv) {
 
   for (size_t i = 0; i < units.size(); ++i) units[i].id = link ? std::to_string(i) : units[i].output;
 
-  if (opts.whole && !link) opts.whole = false;  // -c: there is no program yet
+  // For the stock clang: with -flto the linker must read this LLVM's bitcode.
+  std::vector<const char *> linking = user;
+  if (lto && none_of(user, [](StringRef a) { return a.starts_with("-fuse-ld="); })) linking.push_back("-fuse-ld=lld");
+  if (opts.whole && !link) {  // -c: there is no program yet
+    if (lto) runStockClang(clang, user, "-flto without a link step");
+    opts.whole = false;
+  }
+  if (opts.whole)
+    if (std::string why = notWhole(user, units, asked); !why.empty()) runStockClang(clang, linking, "whole program: " + why);
   if (opts.whole) opts.stream = false;
   // Inlining across files is the point: with 60, Lua gains almost nothing.
   if (opts.whole && !opts.importSet) opts.importLimit = 300;
@@ -1190,24 +1146,20 @@ int main(int argc, char **argv) {
   {
     Pool pool(opts.jobs);
     for (Unit &u : units) pool.addFrontEnd([&u, &clang, &pool] { runUnit(u, clang, pool); });
+    OutsideNames outside;
+    std::string notRead;
+    if (opts.whole)
+      pool.addFrontEnd([&] {
+        notRead = outside.read(link->getArguments(), [&](StringRef a) {
+          return any_of(units, [&](const Unit &u) { return u.output == a; });
+        });
+      });
     pool.wait();
     bool ok = true;
     for (Unit &u : units) ok &= u.ok;
     if (opts.whole && ok) {
-      bool closed = true;
-      for (StringRef a : link->getArguments()) {
-        if (a == "-shared" || a == "-export-dynamic" || a == "--export-dynamic" || a == "-E" || a == "-r" || a.starts_with("--dynamic-list")) closed = false;
-        // Another library may call a function of the program by its name.
-        if (a.starts_with("-l"))
-          closed &= is_contained({"c", "m", "gcc", "gcc_s", "gcc_eh", "stdc++", "pthread", "dl", "rt"}, a.drop_front(2));
-        bool ours = any_of(units, [&](const Unit &u) { return u.output == a; });
-        StringRef name = sys::path::filename(a);
-        if (!ours && !a.starts_with("-") && !name.starts_with("crt") && !name.starts_with("Scrt")
-            && (name.ends_with(".o") || name.ends_with(".a") || name.contains(".so")) && !name.starts_with("ld-linux"))
-          closed = false;
-      }
-      if (std::string why = runWhole(units, closed, pool); !why.empty())
-        return errs() << "clang-warp: error: --warp-whole: " << why << "\n", 1;
+      std::string why = notRead.empty() ? runWhole(units, outside, pool) : notRead;
+      if (!why.empty()) comp->CleanupFileList(comp->getTempFiles()), runStockClang(clang, linking, "whole program: " + why);
     }
   }
   double compiled = since(start);
@@ -1222,7 +1174,7 @@ int main(int argc, char **argv) {
         if (!piece.error.empty()) u.errors.push_back(piece.error);
       }
     }
-    errs() << u.diagnostics;
+    if (!opts.whole || !u.ok) errs() << u.diagnostics;  // otherwise after the link, which may start all over
     failed |= !u.ok;
     for (const std::string &e : u.errors)
       if (!e.empty()) errs() << "clang-warp: error: " << e << "\n", failed = true;
@@ -1267,7 +1219,14 @@ int main(int argc, char **argv) {
         }
       if (!ours) v.push_back(a);
     }
-    ok = linkInProcess(v);
+    std::string messages;
+    raw_string_ostream os(messages);
+    ok = linkInProcess(v, opts.whole ? static_cast<raw_ostream &>(os) : errs());
+    if (opts.whole) {
+      if (!ok) cleanup(), runStockClang(clang, linking, "whole program: the link failed");
+      for (Unit &u : units) errs() << u.diagnostics;
+      errs() << os.str();
+    }
   }
   cleanup();
   if (opts.time || opts.checkIr)

@@ -87,13 +87,14 @@ if [ ! -s "$work/warp.profdata" ]; then
 fi
 echo "3/3 optimized LLVM"
 targets="$libs"
-if [ "$LLVM" = 23 ]; then targets="$libs clang"; fi
+if [ "$LLVM" = 23 ]; then targets="$libs clang lld"; fi
 llvm pgo $tables -DLLVM_PROFDATA_FILE="$work/warp.profdata"
 if [ "$LLVM" = 23 ]; then
   clang=$CLANG_DIR
   mkdir -p "$clang/bin" "$clang/lib"
   cp "$work/pgo/bin/clang-23" "$clang/bin/clang"
   ln -sf clang "$clang/bin/clang++"
+  cp "$work/pgo/bin/lld" "$clang/bin/ld.lld"
   cp -r "$work/pgo/lib/clang" "$clang/lib/"
 fi
 link pgo "$out" -fprofile-instr-use="$work/warp.profdata"
