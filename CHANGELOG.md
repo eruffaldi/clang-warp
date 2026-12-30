@@ -6,6 +6,27 @@ What changed and why, newest first. There are no numbered versions yet, so entri
 
 "2 threads" is the development machine; "22 threads" is a Core Ultra 9 185H under WSL.
 
+## Milestone 2026
+
+Where the project stands at the end of 2026: which mode suits which kind of program. All builds are from scratch,
+compared with clang at `-O3`.
+
+| Program | Mode | Build | Price |
+|---|---|---|---|
+| One huge C file (SQLite) | `--warp-stream` | 1.04 s against 16.4 s, 22 threads | the program is 5% slower with LLVM 23, 8.5% with LLVM 18: for development more than for releases |
+| The same, for a release | `--warp-pipeline=full` | 1.59 s against 16.4 s, 22 threads | none measured |
+| Many C files (Lua) | `-flto` | 4.0 s against 7.4 s of clang's own `-flto`, 2 threads | none: 11.4% fewer instructions than without it, 14.2% with clang's. Of six programs only Lua gains much |
+| C++ files with a common first header (Ledger, Boost) | `--warp-layers` | 93 s against 143 s without it and 195 s of clang, 2 threads | none from the option: same objects, byte for byte. Only for several files in one command |
+| C++ files without a common start (i2pd) | default | `--warp-layers` has no clear effect | |
+| One heavy C++ file (`format-test.cc` of fmt) | default | 6.7 s against 9.1 s before files with `<iostream>` were cut, 2 threads | the front end sets the limit |
+| Loops that vectorize (zlib, lz4, zstd) | `--warp-pipeline=full` | | the default passes run 18 to 30% more instructions |
+
+The 22-thread and SQLite figures use the LLVM optimized with a profile (`Dockerfile.pgo`), and so do those for Lua and Ledger. FTLC
+builds the same SQLite in 0.33 s: it has its own code generator, while clang-warp keeps LLVM's.
+
+`-flto` and `--warp-layers` are not measured on 22 threads yet. The modes are still separate options; choosing among them,
+or making one of them the only one, is left for later.
+
 ## 2026-12-30
 
 ### `--warp-layers`: read a common C++ start once

@@ -74,6 +74,9 @@ In each table every result must say `same` or `pass`, and every IR check `0 wron
 
 ## Backlog
 
+- [ ] **Put the repository in order.** Either sort the modes by use, as in the [2026 milestone](CHANGELOG.md#milestone-2026), or settle on
+  one and remove the rest.
+
 - [ ] **Header layers for C++, next step.** `--warp-layers` shares starts that are already equal: a third less time in Ledger,
   nothing clear without a common header. To decide: whether to read standard headers first, step 3 of
   [design/header-layers.md](design/header-layers.md). The prototype saves 6 to 20% of front-end time there.
