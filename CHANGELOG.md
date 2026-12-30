@@ -1,0 +1,71 @@
+# Changelog
+
+What changed and why, newest first. There are no numbered versions yet, so entries go by date. All measurements are in
+[test_history.md](test_history.md), what is left to do in [TODO.md](TODO.md), and what was tried and set aside in
+[alternative/](alternative).
+
+"2 threads" is the development machine; "22 threads" is a Core Ultra 9 185H under WSL.
+
+## 2026-12-30
+
+### `-flto` optimizes all C files of a command as one program
+
+```sh
+clang-warp -O3 -flto *.c -o app
+```
+
+**Before**, clang-warp left every `-flto` to the stock clang. **Now** it joins the files in memory, makes local every name
+that nothing outside the program can see, drops what nobody uses, and compiles the result in parallel partitions, as it does
+for one large file. It uses clang's own passes (`full`), because who asks for `-flto` wants a fast program.
+
+| 2 threads, `-O3` | clang `-flto` | clang-warp `-flto` | Instructions run, clang-warp against clang without `-flto` |
+|---|---|---|---|
+| Lua | 7.4 s | 4.0 s | -11.4% |
+| zstd | 22.8 s | 8.2 s | 0% |
+| QuickJS | 24.1 s | 9.8 s | -2.4% |
+| SQLite | 28.9 s | 11.6 s | -1.5% |
+
+**Why not always?** That was the plan. But of six C programs only Lua gains much, and clang's own LTO gains nothing on the
+others either: they have few hot calls between files. Always on, most builds would only take longer. `-flto` is the sign that
+the user wants it.
+
+**Safety.** A library may call a function of the program by its name, so the symbol tables of the libraries and objects on the
+link line are read, and those names stay visible; so do names in assembly and in custom sections. What clang-warp cannot
+handle goes to the stock clang: C++, `-g`, `-O0`, `-c`, `-shared`, unusual linker options, and any program whose link
+fails. `tests/whole.sh` checks 23 such cases.
+
+**Limits.** One command must make the executable, and the files are joined on one thread. Not measured on 22 threads yet.
+
+### Also
+
+- `--warp-whole` does the same without `-flto`, also for C++ and with the `balanced` passes. An experiment.
+- The build of LLVM 23 now includes its linker, which the stock clang 23 needs for `-flto`.
+- This changelog.
+
+## 2026-12-29
+
+- **Backlog:** read the common start of C++ files only once. Measured on two projects with Boost: 91% of the text to read is
+  shared in Ledger, 21% in i2pd. Nothing implemented.
+
+## 2026-12-28
+
+- **Large C++ files are cut into partitions.** Since GCC 13, `<iostream>` holds one line of assembly, and any assembly used to
+  forbid partitions: most C++ files were compiled as one block. That one harmless form is now allowed. `format-test.cc` of
+  fmt goes from 1 partition to 15, and from 9.1 to 6.7 s on 2 threads.
+- **LLVM 23.1.8** can replace LLVM 18.1.3 in the build with a profile. On 2 threads SQLite builds 10 to 13% faster, and runs
+  slightly faster. LLVM 18 is still the default.
+- `--warp-front-core` and `--warp-late-copies`: two experiments on the front end of `--warp-stream`, off by default.
+- The benchmark gives mean, standard deviation and worst case, and a 95% range for the difference from clang.
+- Set aside: IR without lifetime markers.
+
+## 2026-12-27
+
+- **First version:** clang, optimizer and lld in one process; each file cut into partitions that are compiled in parallel.
+  SQLite with 22 threads: 15.9 s with clang, 1.95 s with clang-warp.
+- **`--warp-stream`:** compiles one large C file while clang is still reading it.
+- **LLVM optimized with a profile** (`pgo/build.sh`, `Dockerfile.pgo`), without changes to its code. SQLite with 22 threads:
+  **1.04 s** with `--warp-stream`, 1.36 s without.
+- Shorter slowest partition, the heaviest first, and huge pages for large inputs.
+- Measured that with 22 threads the processor is the limit, not the way the work is split.
+- Set aside, each with its results: a parallel C front end, LLVM's fast code generator, shared standard headers, less
+  inlining alone.

@@ -139,6 +139,8 @@ More threads would not help here. When 22 separate one-thread builds run at once
 every 1.4 s, about what one build with 22 threads takes: only less work makes it faster, and the optimized LLVM is that.
 The measurements are in [test_history.md](test_history.md); `bench/threads.sh` and `bench/scaling.sh` repeat them.
 
+What changed over time, and why, is in [CHANGELOG.md](CHANGELOG.md).
+
 ## Checks
 
 Lua's test suite (7 configurations), fmt 11.0.2's test programs (11) and SQLite's `veryquick` (330,215 tests, 0
