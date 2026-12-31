@@ -72,6 +72,21 @@ In each table every result must say `same` or `pass`, and every IR check `0 wron
   time clang-warp++ --warp-layers -O3 <options> -c src/*.cc
   ```
 
+## 2027
+
+- [ ] **Choose the mode by itself** (`--warp-auto`, or a helper that prints the options). Look at the command and the sources before
+  compiling: number and size of the files, C or C++, a common first header, loops that vectorize, `-O` level and whether the
+  command also links. The rules start from the [2026 milestone](CHANGELOG.md#milestone-2026). No profile of the user's program.
+  It must say what it chose and why, and never choose a slower program without being asked: `--warp-stream` costs 5 to 8.5%.
+- [ ] **A build server** that is told which files changed, or watches them, and builds again only what is needed.
+  - It keeps the state of clang after the headers, as `--warp-layers` does with `fork`, so a changed file starts from there.
+  - It keeps compiled partitions, by the hash of their IR. The planner must first be made stable: today a new function may
+    move the borders of the partitions after it.
+  - With a small client in place of the compiler, `make` could use it too, one file at a time. `--warp-layers` cannot do that.
+  - The test: after any series of edits, the output must be that of a build from scratch, byte for byte.
+
+  This reopens the decision not to cache partitions, taken when the only use was building from scratch.
+
 ## Backlog
 
 - [ ] **Put the repository in order.** Either sort the modes by use, as in the [2026 milestone](CHANGELOG.md#milestone-2026), or settle on
