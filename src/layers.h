@@ -375,19 +375,10 @@ class Layers {
     return !in.bad;
   }
 
-public:
-  unsigned trees = 0, count = 0, again = 0;
-  explicit Layers(std::deque<Unit> &units) : units(units) {}
-  bool has(unsigned i) const { return !taken.empty() && taken[i]; }
-
-  // Before any thread exists.
-  void start(const std::string &self, unsigned threads) {
-    jobs = threads;
-    // The same options, the same directory and the same first layer.
+  // Files with the same options, the same directory and the same first layer.
+  std::map<std::string, Group> findGroups() {
     std::map<std::string, Group> groups;
     files.resize(units.size());
-    taken.assign(units.size(), 0);
-    if (units.size() < 2 || units.size() > 400) return;
     for (unsigned i = 0; i < units.size(); ++i) {
       const auto &a = units[i].args;
       std::string key;
@@ -415,6 +406,39 @@ public:
       g.capacity = std::max(g.capacity, size);
       g.units.push_back(i);
     }
+    return groups;
+  }
+
+public:
+  unsigned trees = 0, count = 0, again = 0;
+  explicit Layers(std::deque<Unit> &units) : units(units) {}
+  bool has(unsigned i) const { return !taken.empty() && taken[i]; }
+
+  // For --warp-advise: how much of the text of all files would not be read again. readAfter[i][k] is what file i has read
+  // after its k-th layer.
+  uint64_t sharedText(ArrayRef<std::vector<uint64_t>> readAfter) {
+    if (units.size() < 2 || units.size() > 400) return 0;
+    uint64_t saved = 0;
+    std::function<void(const std::vector<unsigned> &, size_t)> walk = [&](const std::vector<unsigned> &group, size_t depth) {
+      if (group.size() < 2) return;
+      std::map<std::string, std::vector<unsigned>> next;
+      for (unsigned i : group)
+        if (depth < files[i].layers.size()) next[files[i].layers[depth]].push_back(i);
+      for (auto &[_, part] : next) {
+        const auto &r = readAfter[part[0]];
+        if (depth < r.size()) saved += (part.size() - 1) * (r[depth] - (depth ? r[depth - 1] : 0));
+        walk(part, depth + 1);
+      }
+    };
+    for (auto &[_, g] : findGroups()) walk(g.units, 0);
+    return saved;
+  }
+  // Before any thread exists.
+  void start(const std::string &self, unsigned threads) {
+    jobs = threads;
+    taken.assign(units.size(), 0);
+    if (units.size() < 2 || units.size() > 400) return;
+    std::map<std::string, Group> groups = findGroups();
     std::vector<Group *> shared;
     for (auto &[_, g] : groups)
       if (g.units.size() > 1) shared.push_back(&g);

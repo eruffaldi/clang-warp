@@ -6,6 +6,32 @@ What changed and why, newest first. There are no numbered versions yet, so entri
 
 "2 threads" is the development machine; "22 threads" is a Core Ultra 9 185H under WSL.
 
+## 2027-01-01
+
+### `--warp-advise`: which options suit a program
+
+It looks at the files of a command, compiles nothing, and names the options for the fastest build and the fastest program.
+`bench/evaluate.sh` measures a program in every mode and prints a line for the table behind the advice, `src/measured.h`.
+How they work is in the [README](README.md#which-options).
+
+**What it is based on.** Eleven C and six C++ programs in all modes. Seven of them were first measured after the first rules were
+written, and changed them:
+
+- The rule for `-flto` was the number of calls between files. It failed on Wren and Duktape, and is gone: `-flto` is now
+  the advice for the fastest program whenever it applies. It never ran more than 3.4% more instructions than clang.
+- "Programs that compress data lose most" was wrong: bzip2 loses 3%, the interpreter Duktape 25%. No property of the
+  sources that was tried predicts this, so the range is printed instead.
+- The rules as they are now were then right on the last four, Gravity, wasm3, Squirrel and ninja, to 2% of the build time.
+
+**Also corrected:** `-flto` gains more often than the 2026 milestone says. Against clang, Gravity runs 7% and wasm3 6% fewer
+instructions, besides Lua.
+
+### Fixed: undefined symbols with `--warp-stream`
+
+A static function that is called first and is `always_inline` only at its definition, much later in the file, was left
+undefined: the link failed, or with `-c` the object was broken without a message. Found with Duktape. Such a file is now
+compiled in the usual way, and no object can be left with a static name that nobody defines. Other output is unchanged.
+
 ## Milestone 2026
 
 Where the project stands at the end of 2026: which mode suits which kind of program. All builds are from scratch,

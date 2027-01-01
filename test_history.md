@@ -107,6 +107,32 @@ against clang `-O3`; the times of the programs were too noisy to use.
 `tests/whole.sh` has 23 cases of names used from outside (own `malloc`, callbacks from libraries, assembly, linker sets,
 `dlsym`, weak symbols) and of errors; all behave as with clang, on LLVM 18 and 23. Lua's suite passes.
 
+## All modes on eleven C programs, 2 threads
+
+For `--warp-advise`. `-O3 -march=haswell`, LLVM 18 optimized with a profile; mean of 3 builds, 4 for SQLite. Instructions run by a
+small workload, against clang `-O3` (valgrind). Build seconds, and program:
+
+| | clang | `fast` | default | `--warp-stream` | `full` | `-flto` |
+|---|---|---|---|---|---|---|
+| Lua | 6.03 | 2.85, +7.8% | 1.55, +6.8% | 1.47, +6.0% | 1.92, +0.2% | 3.80, -11.2% |
+| zlib | 2.05 | 0.36, +18.7% | 0.43, +18.3% | 0.46, +18.3% | 0.66, 0% | 0.66, -0.1% |
+| lz4 | 5.12 | 1.25, +28.5% | 1.49, +27.2% | 1.40, +32.8% | 2.06, 0% | 2.72, 0% |
+| zstd | 19.49 | 4.29, +28.1% | 4.87, +25.1% | 6.69, +25.1% | 7.42, 0% | 8.65, 0% |
+| QuickJS | 20.08 | 7.18, +5.2% | 5.08, +4.7% | 4.52, +7.3% | 7.18, -0.3% | 9.86, -2.4% |
+| SQLite and `speedtest1` | 25.14 | 4.66, +4.7% | 5.37, +6.4% | 5.05, +7.3% | 8.12, -0.6% | 13.40, -1.5% |
+| bzip2 | 2.65 | | 0.57, +3.0% | 0.50, -0.7% | 1.01, 0% | 1.18, +3.4% |
+| Wren | 3.12 | | 0.68, -0.6% | 0.82, +2.8% | 0.92, 0% | 1.74, -1.9% |
+| Duktape 2.0.1 | 12.36 | | 1.83, +25.3% | given up: 2.16 | 2.78, +10.6% | 5.13, -0.6% |
+| Gravity | 5.70 | | 1.54, +2.3% | 1.62, +6.1% | 2.11, 0% | 3.53, -7.2% |
+| wasm3 | 6.28 | | 1.63, +6.7% | 1.78, +3.4% | 2.27, +3.3% | 3.45, -5.6% |
+
+C++, build only: Squirrel (12 files, 75% of the text in common) 1.41 s, 1.21 s with `--warp-layers`; ninja (33 files, 4%) 6.95
+and 6.80 s.
+
+- With 2 threads `--warp-stream` is no safe choice: 37% slower on zstd, 20% on Wren, 12% faster on bzip2.
+- `full` is not always clang's speed: Duktape runs 10.6% more. With `--warp-import=300` it is level with clang, but the build
+  takes twice as long, as with `-flto`.
+
 ## Header layers for C++, 2 threads
 
 `--warp-layers` against the same command without it: `clang-warp++ -O3 -w -c` with all files, `balanced`. Time of the whole

@@ -74,10 +74,19 @@ In each table every result must say `same` or `pass`, and every IR check `0 wron
 
 ## 2027
 
-- [ ] **Choose the mode by itself** (`--warp-auto`, or a helper that prints the options). Look at the command and the sources before
-  compiling: number and size of the files, C or C++, a common first header, loops that vectorize, `-O` level and whether the
-  command also links. The rules start from the [2026 milestone](CHANGELOG.md#milestone-2026). No profile of the user's program.
-  It must say what it chose and why, and never choose a slower program without being asked: `--warp-stream` costs 5 to 8.5%.
+- [ ] **More data for `--warp-advise`.** Almost all of it is from 2 threads, where the modes differ less. First the programs in
+  the image, then your own; each run ends with a line for `src/measured.h`. Build the image again first.
+
+  ```sh
+  docker run --rm -w /src/lua clang-warp-pgo bash -c 'evaluate -r "{} -e \"for i=1,2e6 do t={i} end\"" Lua clang-warp -O3 \
+    -march=haswell -DLUA_USE_POSIX $(ls *.c | grep -v "onelua\|ltests") -lm'
+  docker run --rm -w /src/sqlite clang-warp-pgo evaluate -r '{} --memdb --size 3' SQLite clang-warp -O3 -march=haswell \
+    sqlite3.c speedtest1.c -lm
+  docker run --rm -v "$PWD:/work" clang-warp-pgo evaluate -r '{} <arguments>' <name> clang-warp -O3 <options and files>
+  ```
+
+- [ ] **Choose the mode by itself** (`--warp-auto`): when the advice has proved right with that data. Never a slower program
+  without being asked: only `--warp-layers`, which makes the same objects, can be automatic without a doubt.
 - [ ] **A build server** that is told which files changed, or watches them, and builds again only what is needed.
   - It keeps the state of clang after the headers, as `--warp-layers` does with `fork`, so a changed file starts from there.
   - It keeps compiled partitions, by the hash of their IR. The planner must first be made stable: today a new function may

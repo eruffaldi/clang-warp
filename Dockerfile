@@ -51,13 +51,14 @@ RUN cmake -G Ninja -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_INSTALL_PREF
 
 FROM base
 # Sanitizer runtimes, for the builds that clang-warp hands to the stock clang.
-RUN apt-get update && apt-get install -y --no-install-recommends 'libclang-rt-18-dev=1:18.1.3-1*' \
+RUN apt-get update && apt-get install -y --no-install-recommends valgrind 'libclang-rt-18-dev=1:18.1.3-1*' \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /opt/clang-warp/bin/ /usr/local/bin/
 COPY --from=ftlc /opt/ftlc /usr/local/bin/ftlc
 COPY --from=sources /src/amalgamation/sqlite3.c /src/amalgamation/sqlite3.h /src/amalgamation/speedtest1.c /src/sqlite/
 COPY --from=sources /src/lua /src/lua
 COPY bench/bench.sh /usr/local/bin/bench
+COPY bench/evaluate.sh /usr/local/bin/evaluate
 COPY tests /usr/local/share/clang-warp/tests
 WORKDIR /work
 CMD ["bench"]

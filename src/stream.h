@@ -41,6 +41,7 @@ class StreamConsumer : public clang::ASTConsumer {
   StringSet<> statics;       // file-scope names with internal linkage
   StringSet<> defined;       // functions and variables that some chunk already defines
   StringSet<> forced;        // always_inline static functions: each chunk has its own copy, always inlined
+  StringSet<> mentioned;     // static names that closed chunks use and do not define
   StringSet<> markedUsed;    // got a temporary "used" attribute, so that clang emits them at once
   std::vector<std::pair<std::string, clang::FunctionDecl *>> bodies;  // defined in the open chunk
   std::vector<clang::FunctionDecl *> offered;  // clang gets these again in each chunk, to use when mentioned
@@ -146,6 +147,8 @@ public:
     if (!problem.empty()) return true;
     if (f) {
       if (f->getFormalLinkage() == clang::Linkage::Internal && f->hasAttr<clang::AlwaysInlineAttr>()) {
+        // Chunks that are already closed count on one shared definition.
+        if (mentioned.contains(f->getName())) return refuse("an always_inline function that is used before its definition"), true;
         forced.insert(f->getName());
         offered.push_back(f);
         early.insert(f->getName());
@@ -260,6 +263,7 @@ private:
         f->addFnAttr(Attribute::NoUnwind);
       }
       if (local) {
+        if (!definition) mentioned.insert(name);
         g.setName(name + suffix);
         if (g.getName() != name + suffix) refuse("a name clash: " + name);
         if (g.hasLocalLinkage()) g.setLinkage(GlobalValue::ExternalLinkage);
@@ -301,6 +305,9 @@ private:
       offered.push_back(f);
       early.insert(f->getName());
     }
+    if (last)  // no object may be left with a name that nobody defines
+      for (auto &n : mentioned)
+        if (!defined.contains(n.getKey())) refuse("a static name that no chunk defines: " + n.getKey().str());
     c->number = chunks;
     if (late) late->add(c->module.get(), std::move(names));
     // The old generator holds handles into the module: it must go before another thread touches the module.

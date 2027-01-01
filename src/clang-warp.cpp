@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -51,6 +52,7 @@
 #include "clang/Driver/Tool.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/CompilerInvocation.h"
+#include "clang/Frontend/FrontendActions.h"
 #include "clang/Frontend/TextDiagnosticPrinter.h"
 #include "lld/Common/Driver.h"
 #include "llvm/ADT/DenseMap.h"
@@ -65,6 +67,7 @@
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
@@ -111,6 +114,8 @@ struct Config {
   bool pipelineSet = false;
   bool time = false, verify = false;
   bool stream = false, checkIr = false;
+  bool advise = false;  // say which options suit the command, and compile nothing
+  bool adviseRow = false;  // in the form that bench/evaluate.sh reads
   bool layers = false;  // C++ files that start alike share the reading of that start
   bool whole = false;  // all files of the command as one program
   bool frontCore = false, lateCopies = false;  // experiments
@@ -980,6 +985,7 @@ bool afterFront(Unit &u, std::unique_ptr<Module> m, double front) {
 
 #include "whole.h"
 #include "layers.h"
+#include "advise.h"
 
 // ---------------------------------------------------------------- linking
 
@@ -1000,6 +1006,11 @@ bool linkInProcess(ArrayRef<const char *> args, raw_ostream &messages = errs()) 
 }
 
 [[noreturn]] void runStockClang(const std::string &clang, ArrayRef<const char *> args, StringRef why) {
+  if (opts.advise) {
+    outs() << "clang-warp: use clang itself. clang-warp would only pass this command on: " << why << ".\n";
+    outs().flush();
+    _exit(opts.adviseRow ? 3 : 0);
+  }
   if (opts.time) errs() << "clang-warp: using stock clang: " << why << "\n";
   errs().flush();
   std::vector<char *> argv{const_cast<char *>(clang.c_str())};
@@ -1022,6 +1033,7 @@ const char *usage =
     "  --warp-front-core                   with --warp-stream: a fast core of its own for the front end (experiment)\n"
     "  --warp-late-copies                  with --warp-stream: other threads make the inlining copies (experiment)\n"
     "  --warp-whole                        optimize all files of the command as one program; -flto does it for C\n"
+    "  --warp-advise                       look at the files and say which options suit them; compiles nothing\n"
     "  --warp-layers                       C++ files that start alike share the reading of it (experiment)\n"
     "  --warp-verify                       run the IR verifier on every partition\n"
     "Every other option is clang's. Run it as clang-warp++ to link the C++ library.\n";
@@ -1070,6 +1082,8 @@ int main(int argc, char **argv) {
     else if (a == "--warp-late-copies") opts.lateCopies = true;
     else if (a == "--warp-whole") opts.whole = true;
     else if (a == "--warp-layers") opts.layers = true;
+    else if (a == "--warp-advise") opts.advise = true;
+    else if (a == "--warp-advise=row") opts.advise = opts.adviseRow = true;
     else if (a == "--warp-stream") opts.stream = true;
     else if (a == "--warp-check-ir") opts.stream = opts.checkIr = true;
     else if (a.consume_front("--warp-partition=")) number(a, opts.partWeight), opts.chunkWeight = opts.partWeight;
@@ -1096,7 +1110,7 @@ int main(int argc, char **argv) {
     if (a == "-flto" || a.starts_with("-flto=")) lto = true;
     if (a == "-fno-lto") lto = false;
   }
-  if (lto) opts.whole = true;
+  if (lto) opts.whole = !opts.advise;
   if (lto && !opts.pipelineSet) opts.pipeline = Pipeline::Full;  // it is asked for the program's speed
   for (const char *a : user)
     if (!lto || !StringRef(a).starts_with("-flto")) args.push_back(a);
@@ -1139,6 +1153,14 @@ int main(int argc, char **argv) {
   if (link && !StringRef(link->getExecutable()).contains("lld")) runStockClang(clang, user, "another linker");
 
   for (size_t i = 0; i < units.size(); ++i) units[i].id = link ? std::to_string(i) : units[i].output;
+
+  if (opts.advise) {
+    std::string noWhole = link ? notWhole(user, units, false) : "the command does not link";
+    int code = advise(units, clang, noWhole);
+    outs().flush();
+    comp->CleanupFileList(comp->getTempFiles());
+    return code;
+  }
 
   // For the stock clang: with -flto the linker must read this LLVM's bitcode.
   std::vector<const char *> linking = user;

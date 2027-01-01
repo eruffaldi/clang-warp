@@ -30,6 +30,7 @@ check statics streamed statics.c
 check linkage streamed linkage.c
 check control streamed control.c
 check always-inline serial always_inline.c
+check always-inline-late serial always_inline_late.c
 check two-files streamed two_a.c two_b.c
 check pragma-and-alias serial pragma.c
 warn="-O2 -Wall -Wextra -c warnings.c -fno-color-diagnostics"

@@ -39,8 +39,30 @@ Options are clang's; `clang-warp++` links the C++ library. `CC=clang-warp CXX=cl
 | `-flto`, `-flto=thin` | optimize all C files of the command as one program, see below |
 | `--warp-whole` | the same without `-flto`: also for C++, and with the `balanced` passes (experiment) |
 | `--warp-layers` | C++ files of one command that start with the same lines share the reading of them (experiment) |
+| `--warp-advise` | compile nothing, and say which of these options suit the files, see below |
 | `--warp-time` | time of each phase |
 | `--warp-verify` | check the IR of every partition |
+
+### Which options?
+
+Put `--warp-advise` before the options and files of a command:
+
+```sh
+clang-warp --warp-advise -O3 sqlite3.c speedtest1.c -lm
+```
+
+It runs the front end on C files and the preprocessor on C++ files, compiles nothing, and names the options for the fastest
+build and for the fastest program. The advice comes from the programs measured so far, in [src/measured.h](src/measured.h):
+what paid for the most similar one. How much speed a program loses with the default passes cannot be told from its
+sources, so it gives the range instead. To know, measure it; `{}` stands for the program:
+
+```sh
+bench/evaluate.sh -r '{} -9 < big.txt' zlib clang-warp -O3 *.c test/minigzip.c
+docker run --rm -v "$PWD:/work" clang-warp evaluate -r '{} -9 < big.txt' zlib clang-warp -O3 ...    # in Docker
+```
+
+That builds the program in each mode, counts the instructions it runs, says what following the advice costs, and prints a
+line for `src/measured.h`.
 
 ## How it works
 
